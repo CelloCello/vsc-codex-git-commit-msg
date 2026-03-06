@@ -52,7 +52,7 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "package": "vsce package --target darwin-x64",
+    "package": "vsce package --target darwin-arm64",
     "publish": "vsce publish"
   },
   "devDependencies": {
