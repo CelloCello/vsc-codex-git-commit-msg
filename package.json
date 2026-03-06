@@ -1,9 +1,18 @@
 {
   "name": "codex-git-commit-message",
   "displayName": "Codex Git Commit Message Generator",
-  "description": "Generate commit messages from git diff directly in the SCM input box.",
-  "version": "0.0.1",
+  "version": "0.0.3",
   "publisher": "thewebmonk",
+  "description": "Generate commit messages from git diff directly in the SCM input box.",
+  "categories": [
+    "SCM Providers",
+    "Other"
+  ],
+  "icon": "resources/icon.png",
+  "galleryBanner": {
+    "color": "#3941FF",
+    "theme": "dark"
+  },
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -16,15 +25,16 @@
   "engines": {
     "vscode": "^1.85.0"
   },
-  "categories": [
-    "Other"
+  "os": [
+    "darwin"
   ],
+  "pricing": "Free",
   "main": "./out/extension.js",
   "contributes": {
     "commands": [
       {
         "command": "thewebmonk.git.generateCommitMessage",
-        "title": "Generate Commit Message",
+        "title": "Codex: Generate Commit Message",
         "icon": "$(sparkle)"
       }
     ],
@@ -42,7 +52,8 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "package": "vsce package"
+    "package": "vsce package --target darwin-x64",
+    "publish": "vsce publish"
   },
   "devDependencies": {
     "@vscode/vsce": "^3.7.1",
