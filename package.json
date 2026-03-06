@@ -1,0 +1,52 @@
+{
+  "name": "codex-git-commit-message",
+  "displayName": "Codex Git Commit Message Generator",
+  "description": "Generate commit messages from git diff directly in the SCM input box.",
+  "version": "0.0.1",
+  "publisher": "thewebmonk",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/thewebmonk/vsc-codex-git-commit-msg.git"
+  },
+  "homepage": "https://github.com/thewebmonk/vsc-codex-git-commit-msg#readme",
+  "bugs": {
+    "url": "https://github.com/thewebmonk/vsc-codex-git-commit-msg/issues"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "thewebmonk.git.generateCommitMessage",
+        "title": "Generate Commit Message",
+        "icon": "$(sparkle)"
+      }
+    ],
+    "menus": {
+      "scm/title": [
+        {
+          "command": "thewebmonk.git.generateCommitMessage",
+          "when": "scmProvider == git",
+          "group": "navigation@100"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "vsce package"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "^3.7.1",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.4.0"
+  }
+}
