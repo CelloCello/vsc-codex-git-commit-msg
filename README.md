@@ -4,7 +4,7 @@ Generate clean, conventional commit messages from your current Git diff directly
 
 ## Why this extension
 
-Writing good commit messages takes context switching. This extension reads staged and unstaged changes, asks Codex to propose a concise single-line message, and inserts it where you already commit.
+Writing good commit messages takes context switching. This extension reads your Git changes, asks Codex to propose a concise single-line message, and inserts it where you already commit.
 
 ## Features
 
@@ -22,6 +22,92 @@ Writing good commit messages takes context switching. This extension reads stage
 
 If Codex CLI is not found or fails, the extension still returns a fallback message based on changed files.
 
+## Settings
+
+This extension adds the following VS Code settings:
+
+- `codexgit.diffMode`
+  - Default: `stagedOnly`
+  - Options:
+    - `stagedOnly`: only sends staged diff content to Codex
+    - `stagedAndUnstaged`: sends both staged and unstaged diff content
+- `codexgit.model`
+  - Default: empty
+  - When set, passed to Codex as `--model <value>`
+- `codexgit.reasoningEffort`
+  - Default: `medium`
+  - Options: `low`, `medium`, `high`, `xhigh`
+  - Passed to Codex as `-c model_reasoning_effort="..."`
+
+## Development
+
+### Prerequisites
+
+- Node.js and npm
+- VS Code `1.85.0` or newer
+- macOS (the extension is published for `darwin`)
+- Git available in your shell
+- Codex CLI (`codex`) available in `PATH` if you want to test AI-generated messages
+
+### Install dependencies
+
+```bash
+npm install
+```
+
+### Build
+
+Compile once:
+
+```bash
+npm run compile
+```
+
+Watch and rebuild on changes:
+
+```bash
+npm run watch
+```
+
+The compiled extension entrypoint is `out/extension.js`.
+
+### Run locally in VS Code
+
+1. Open this repository in VS Code.
+2. Run `npm install`.
+3. Run `npm run compile` once, or keep `npm run watch` running while developing.
+4. Press `F5` to launch an Extension Development Host window.
+5. In the new window, open a Git repository and test the `Codex: Generate Commit Message` command from Source Control or Command Palette.
+
+## Testing
+
+This project currently does not include automated tests. The expected validation flow is manual:
+
+1. Start an Extension Development Host with `F5`.
+2. Open a Git repository with staged changes.
+3. Run `Codex: Generate Commit Message`.
+4. Confirm the generated message is inserted into the SCM input box.
+5. Change settings under `codexgit.*` and verify:
+   - `diffMode = stagedOnly` only considers staged diff
+   - `diffMode = stagedAndUnstaged` includes both diff sections
+   - `model` is passed through to Codex when set
+   - `reasoningEffort` changes the Codex override value
+6. Temporarily make `codex` unavailable and confirm the fallback message still works.
+
+## Packaging
+
+Create a VSIX for local installation or release checks:
+
+```bash
+npm run package
+```
+
+Publish to the marketplace:
+
+```bash
+npm run publish
+```
+
 ## Platform support
 
 - macOS (darwin)
@@ -35,7 +121,7 @@ Open the Source Control view and click the sparkle button in the title bar to ru
 ## Usage
 
 1. Open a Git repository in VS Code.
-2. Make staged and/or unstaged changes.
+2. Make staged changes, or switch `codexgit.diffMode` if you also want unstaged changes included.
 3. Run `Generate Commit Message`:
    - Source Control view title action, or
    - Command Palette (`Cmd/Ctrl+Shift+P`)
@@ -43,13 +129,13 @@ Open the Source Control view and click the sparkle button in the title bar to ru
 
 ## Command
 
-- `Generate Commit Message` (`thewebmonk.git.generateCommitMessage`)
+- `Generate Commit Message` (`codexgit.generateCommitMessage`)
 
 ## How it works
 
-1. Reads both staged and unstaged diffs.
+1. Reads staged changes by default, or both staged and unstaged changes when configured.
 2. Builds a strict prompt for a single-line conventional commit message.
-3. Runs `codex exec` and captures the last message.
+3. Runs `codex exec`, applying configured `model` and `reasoning effort` overrides when present.
 4. Writes the result to the SCM input.
 5. If Codex is unavailable, falls back to:
    - `chore: update <file>` for one file

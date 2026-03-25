@@ -2,7 +2,7 @@
   "name": "codex-git-commit-message",
   "displayName": "Codex Git Commit Message Generator",
   "version": "0.0.3",
-  "publisher": "thewebmonk",
+  "publisher": "sero",
   "description": "Generate commit messages from git diff directly in the SCM input box.",
   "categories": [
     "SCM Providers",
@@ -16,11 +16,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/thewebmonk/vsc-codex-git-commit-msg.git"
+    "url": "https://github.com/CelloCello/vsc-codex-git-commit-msg.git"
   },
-  "homepage": "https://github.com/thewebmonk/vsc-codex-git-commit-msg#readme",
+  "homepage": "https://github.com/CelloCello/vsc-codex-git-commit-msg#readme",
   "bugs": {
-    "url": "https://github.com/thewebmonk/vsc-codex-git-commit-msg/issues"
+    "url": "https://github.com/CelloCello/vsc-codex-git-commit-msg/issues"
   },
   "engines": {
     "vscode": "^1.85.0"
@@ -33,7 +33,7 @@
   "contributes": {
     "commands": [
       {
-        "command": "thewebmonk.git.generateCommitMessage",
+        "command": "codexgit.generateCommitMessage",
         "title": "Codex: Generate Commit Message",
         "icon": "$(sparkle)"
       }
@@ -41,11 +41,48 @@
     "menus": {
       "scm/title": [
         {
-          "command": "thewebmonk.git.generateCommitMessage",
+          "command": "codexgit.generateCommitMessage",
           "when": "scmProvider == git",
           "group": "navigation@100"
         }
       ]
+    },
+    "configuration": {
+      "title": "Codex Git Commit Message Generator",
+      "properties": {
+        "codexgit.diffMode": {
+          "type": "string",
+          "enum": [
+            "stagedOnly",
+            "stagedAndUnstaged"
+          ],
+          "default": "stagedOnly",
+          "scope": "resource",
+          "markdownDescription": "Controls which Git changes are sent to Codex. `stagedOnly` is the default to avoid sending unstaged work.",
+          "enumDescriptions": [
+            "Only include staged changes.",
+            "Include both staged and unstaged changes."
+          ]
+        },
+        "codexgit.model": {
+          "type": "string",
+          "default": "gpt-5.4",
+          "scope": "resource",
+          "markdownDescription": "Optional Codex model override. Leave empty to use the Codex CLI default configuration."
+        },
+        "codexgit.reasoningEffort": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
+          "default": "medium",
+          "scope": "resource",
+          "markdownDescription": "Reasoning effort passed to Codex via `model_reasoning_effort`."
+        }
+      }
     }
   },
   "scripts": {

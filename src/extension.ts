@@ -23,6 +23,17 @@ const fs = require("fs") as {
   unlinkSync: (path: string) => void;
 };
 const path = require("path") as { join: (...paths: string[]) => string };
+const configurationSection = "codexgit";
+const defaultDiffMode = "stagedOnly";
+const defaultReasoningEffort = "medium";
+
+type DiffMode = "stagedOnly" | "stagedAndUnstaged";
+type ReasoningEffort = "low" | "medium" | "high" | "xhigh";
+type ExtensionSettings = {
+  diffMode: DiffMode;
+  model: string;
+  reasoningEffort: ReasoningEffort;
+};
 
 async function runCommand(file: string, args: readonly string[], options: ExecOptions): Promise<string> {
   return new Promise<string>((resolve, reject) => {
@@ -40,6 +51,32 @@ type GitRepository = {
   rootUri: vscode.Uri;
   inputBox: { value: string };
 };
+
+function normalizeDiffMode(value: string | undefined): DiffMode {
+  return value === "stagedAndUnstaged" ? value : defaultDiffMode;
+}
+
+function normalizeReasoningEffort(value: string | undefined): ReasoningEffort {
+  switch (value) {
+    case "low":
+    case "medium":
+    case "high":
+    case "xhigh":
+      return value;
+    default:
+      return defaultReasoningEffort;
+  }
+}
+
+function getExtensionSettings(): ExtensionSettings {
+  const config = vscode.workspace.getConfiguration(configurationSection);
+
+  return {
+    diffMode: normalizeDiffMode(config.get<string>("diffMode")),
+    model: config.get<string>("model")?.trim() ?? "",
+    reasoningEffort: normalizeReasoningEffort(config.get<string>("reasoningEffort")),
+  };
+}
 
 async function getRepositoryFromContext(contextArg?: unknown): Promise<GitRepository | undefined> {
   if (
@@ -64,7 +101,7 @@ async function getRepositoryFromContext(contextArg?: unknown): Promise<GitReposi
   return api.repositories[0];
 }
 
-async function getGitDiffContext(cwd: string): Promise<string> {
+async function getGitDiffContext(cwd: string, diffMode: DiffMode): Promise<string> {
   let stagedDiff = "";
   let unstagedDiff = "";
 
@@ -79,15 +116,17 @@ async function getGitDiffContext(cwd: string): Promise<string> {
     // Ignore and continue.
   }
 
-  try {
-    unstagedDiff = await runCommand("git", ["diff", "--no-color"], {
-      cwd,
-      encoding: "utf8",
-      timeout: 15000,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-  } catch {
-    // Ignore and continue.
+  if (diffMode === "stagedAndUnstaged") {
+    try {
+      unstagedDiff = await runCommand("git", ["diff", "--no-color"], {
+        cwd,
+        encoding: "utf8",
+        timeout: 15000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+    } catch {
+      // Ignore and continue.
+    }
   }
 
   const sections: string[] = [];
@@ -101,7 +140,8 @@ async function getGitDiffContext(cwd: string): Promise<string> {
 }
 
 async function generateCommitMessage(cwd: string): Promise<string> {
-  const gitDiff = await getGitDiffContext(cwd);
+  const settings = getExtensionSettings();
+  const gitDiff = await getGitDiffContext(cwd, settings.diffMode);
   const maxDiffChars = 12000;
   const clippedDiff = gitDiff.length > maxDiffChars
     ? `${gitDiff.slice(0, maxDiffChars)}\n\n[diff truncated]`
@@ -173,9 +213,17 @@ Now generate a commit messages that describe the CODE CHANGES.
 
   for (const codexPath of codexCandidates) {
     try {
+      const codexArgs = ["exec", "--skip-git-repo-check", "-C", cwd, "--output-last-message", outputFile];
+
+      if (settings.model) {
+        codexArgs.push("--model", settings.model);
+      }
+
+      codexArgs.push("-c", `model_reasoning_effort="${settings.reasoningEffort}"`, prompt);
+
       await runCommand(
         codexPath,
-        ["exec", "--skip-git-repo-check", "-C", cwd, "--output-last-message", outputFile, prompt],
+        codexArgs,
         { cwd, encoding: "utf8", timeout: 120000, maxBuffer: 1024 * 1024 }
       );
 
@@ -246,7 +294,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const statusSpinner = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 1000);
   context.subscriptions.push(output, statusSpinner);
 
-  const disposable = vscode.commands.registerCommand("thewebmonk.git.generateCommitMessage", async (repositoryContext?: unknown) => {
+  const disposable = vscode.commands.registerCommand("codexgit.generateCommitMessage", async (repositoryContext?: unknown) => {
     const repository = await getRepositoryFromContext(repositoryContext);
     if (!repository) {
       vscode.window.showErrorMessage("No git repository is available.");

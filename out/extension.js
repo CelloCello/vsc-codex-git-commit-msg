@@ -6,6 +6,9 @@ const vscode = require("vscode");
 const execFile = require("child_process").execFile;
 const fs = require("fs");
 const path = require("path");
+const configurationSection = "codexgit";
+const defaultDiffMode = "stagedOnly";
+const defaultReasoningEffort = "medium";
 async function runCommand(file, args, options) {
     return new Promise((resolve, reject) => {
         execFile(file, args, options, (error, stdout) => {
@@ -16,6 +19,28 @@ async function runCommand(file, args, options) {
             resolve(stdout.trim());
         });
     });
+}
+function normalizeDiffMode(value) {
+    return value === "stagedAndUnstaged" ? value : defaultDiffMode;
+}
+function normalizeReasoningEffort(value) {
+    switch (value) {
+        case "low":
+        case "medium":
+        case "high":
+        case "xhigh":
+            return value;
+        default:
+            return defaultReasoningEffort;
+    }
+}
+function getExtensionSettings() {
+    const config = vscode.workspace.getConfiguration(configurationSection);
+    return {
+        diffMode: normalizeDiffMode(config.get("diffMode")),
+        model: config.get("model")?.trim() ?? "",
+        reasoningEffort: normalizeReasoningEffort(config.get("reasoningEffort")),
+    };
 }
 async function getRepositoryFromContext(contextArg) {
     if (contextArg &&
@@ -34,7 +59,7 @@ async function getRepositoryFromContext(contextArg) {
     const api = await Promise.resolve(gitApi);
     return api.repositories[0];
 }
-async function getGitDiffContext(cwd) {
+async function getGitDiffContext(cwd, diffMode) {
     let stagedDiff = "";
     let unstagedDiff = "";
     try {
@@ -48,16 +73,18 @@ async function getGitDiffContext(cwd) {
     catch {
         // Ignore and continue.
     }
-    try {
-        unstagedDiff = await runCommand("git", ["diff", "--no-color"], {
-            cwd,
-            encoding: "utf8",
-            timeout: 15000,
-            maxBuffer: 4 * 1024 * 1024,
-        });
-    }
-    catch {
-        // Ignore and continue.
+    if (diffMode === "stagedAndUnstaged") {
+        try {
+            unstagedDiff = await runCommand("git", ["diff", "--no-color"], {
+                cwd,
+                encoding: "utf8",
+                timeout: 15000,
+                maxBuffer: 4 * 1024 * 1024,
+            });
+        }
+        catch {
+            // Ignore and continue.
+        }
     }
     const sections = [];
     if (stagedDiff) {
@@ -69,7 +96,8 @@ async function getGitDiffContext(cwd) {
     return sections.length > 0 ? sections.join("\n\n") : "No git diff available.";
 }
 async function generateCommitMessage(cwd) {
-    const gitDiff = await getGitDiffContext(cwd);
+    const settings = getExtensionSettings();
+    const gitDiff = await getGitDiffContext(cwd, settings.diffMode);
     const maxDiffChars = 12000;
     const clippedDiff = gitDiff.length > maxDiffChars
         ? `${gitDiff.slice(0, maxDiffChars)}\n\n[diff truncated]`
@@ -138,7 +166,12 @@ Now generate a commit messages that describe the CODE CHANGES.
     }
     for (const codexPath of codexCandidates) {
         try {
-            await runCommand(codexPath, ["exec", "--skip-git-repo-check", "-C", cwd, "--output-last-message", outputFile, prompt], { cwd, encoding: "utf8", timeout: 120000, maxBuffer: 1024 * 1024 });
+            const codexArgs = ["exec", "--skip-git-repo-check", "-C", cwd, "--output-last-message", outputFile];
+            if (settings.model) {
+                codexArgs.push("--model", settings.model);
+            }
+            codexArgs.push("-c", `model_reasoning_effort="${settings.reasoningEffort}"`, prompt);
+            await runCommand(codexPath, codexArgs, { cwd, encoding: "utf8", timeout: 120000, maxBuffer: 1024 * 1024 });
             if (!fs.existsSync(outputFile)) {
                 continue;
             }
@@ -204,7 +237,7 @@ function activate(context) {
     const output = vscode.window.createOutputChannel('codex commit gen');
     const statusSpinner = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 1000);
     context.subscriptions.push(output, statusSpinner);
-    const disposable = vscode.commands.registerCommand("thewebmonk.git.generateCommitMessage", async (repositoryContext) => {
+    const disposable = vscode.commands.registerCommand("codexgit.generateCommitMessage", async (repositoryContext) => {
         const repository = await getRepositoryFromContext(repositoryContext);
         if (!repository) {
             vscode.window.showErrorMessage("No git repository is available.");
