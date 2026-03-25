@@ -26,6 +26,7 @@ const path = require("path") as { join: (...paths: string[]) => string };
 const configurationSection = "codexgit";
 const defaultDiffMode = "stagedOnly";
 const defaultReasoningEffort = "medium";
+const maxCommitBodyLines = 7;
 
 type DiffMode = "stagedOnly" | "stagedAndUnstaged";
 type ReasoningEffort = "low" | "medium" | "high" | "xhigh";
@@ -34,6 +35,7 @@ type ExtensionSettings = {
   model: string;
   reasoningEffort: ReasoningEffort;
 };
+const commitSubjectPattern = /^(feat|fix|refactor|perf|docs|test|build|ci|chore|style)(\([^)]+\))?:\s+\S/;
 
 async function runCommand(file: string, args: readonly string[], options: ExecOptions): Promise<string> {
   return new Promise<string>((resolve, reject) => {
@@ -76,6 +78,40 @@ function getExtensionSettings(): ExtensionSettings {
     model: config.get<string>("model")?.trim() ?? "",
     reasoningEffort: normalizeReasoningEffort(config.get<string>("reasoningEffort")),
   };
+}
+
+function normalizeCommitMessage(rawMessage: string): string {
+  const message = rawMessage
+    .replace(/\r\n?/g, "\n")
+    .replace(/^```[\w-]*\n?/, "")
+    .replace(/\n?```$/, "")
+    .trim();
+
+  if (!message) {
+    return "";
+  }
+
+  const lines = message.split("\n").map((line: string) => line.trimEnd());
+  const subjectIndex = lines.findIndex((line: string) => commitSubjectPattern.test(line.trim()));
+  const resolvedSubjectIndex = subjectIndex >= 0 ? subjectIndex : lines.findIndex((line: string) => line.trim().length > 0);
+
+  if (resolvedSubjectIndex < 0) {
+    return "";
+  }
+
+  const subject = lines[resolvedSubjectIndex].trim();
+  const bodyLines = lines
+    .slice(resolvedSubjectIndex + 1)
+    .map((line: string) => line.trim())
+    .filter((line: string) => line.length > 0)
+    .map((line: string) => line.replace(/^[-*+]\s+/, "").trim())
+    .filter((line: string) => line.length > 0)
+    .slice(0, maxCommitBodyLines)
+    .map((line: string) => `- ${line}`);
+
+  return bodyLines.length > 0
+    ? `${subject}\n\n${bodyLines.join("\n")}`
+    : subject;
 }
 
 async function getRepositoryFromContext(contextArg?: unknown): Promise<GitRepository | undefined> {
@@ -147,17 +183,20 @@ async function generateCommitMessage(cwd: string): Promise<string> {
     ? `${gitDiff.slice(0, maxDiffChars)}\n\n[diff truncated]`
     : gitDiff;
 
-  const prompt = `You are an AI programming assistant, helping a software developer to come with the best git commit message for their code changes.
-You excel in interpreting the purpose behind code changes to craft succinct, clear commit messages that adhere to the repository's guidelines.
+  const prompt = `You are an AI programming assistant helping a software developer write the best git commit message for their code changes.
+You excel at interpreting the purpose behind code changes and producing succinct commit messages that follow repository conventions.
 
 # First, think step-by-step:
 1. Analyze the CODE CHANGES thoroughly to understand what's been modified.
 2. Identify the purpose of the changes to answer the *why* for the commit messages.
-3. Generate a thoughtful and succinct commit message for the given CODE CHANGES. It MUST follow the the established writing conventions.
+3. Generate a thoughtful and succinct commit message for the given CODE CHANGES. It MUST follow the established writing conventions.
 4. Remove any meta information like issue references, tags, or author names from the commit message. The developer will add them.
+5. Do not guess product intent that is not supported by the CODE CHANGES.
 
 Format:
 <type>(optional-scope): <summary>
+
+<optional body list>
 
 # Types:
 feat     new feature
@@ -181,16 +220,28 @@ style    formatting only
 # Scope rules:
 - use module/component name if obvious
 - examples: auth, api, cli, ui, db
+- omit the scope if it is not obvious
 
 # Output rules:
 - return ONLY the commit message
-- no explanations
-- single line only
+- no explanations outside the commit message
+- the first line must be the subject in the required format
+- the body is optional
+- if present, insert exactly one blank line between subject and body
+- if present, the body must be a list with each line starting with "- "
+- the body must be concise and no more than 7 bullet lines
+- each bullet should focus on motivation, impact, or notable behavior
+- do not repeat the subject in the body
+- avoid markdown other than the required "- " body list, and do not use code fences, quotes, or file dumps
+- if the change is small, return only the subject line
+- prefer the most important change when the diff contains mixed edits
+- prefer docs/test/build/ci/chore/style when those are the primary changes
+- ignore formatting noise, snapshots, generated lockfiles, and unrelated churn unless they are the main change
 
 # CODE CHANGES:
 ${clippedDiff}
 
-Now generate a commit messages that describe the CODE CHANGES.
+Now generate a commit message that describes the CODE CHANGES.
 `;
 
   // const prompt = `${ruleset}\n\nUse this git diff as the source of truth:\n\n${clippedDiff}`;
@@ -231,9 +282,9 @@ Now generate a commit messages that describe the CODE CHANGES.
         continue;
       }
 
-      const message = fs.readFileSync(outputFile, "utf8").trim();
+      const message = normalizeCommitMessage(fs.readFileSync(outputFile, "utf8"));
       if (message) {
-        return message.split("\n")[0].trim();
+        return message;
       }
     } catch {
       // Try the next available codex binary.

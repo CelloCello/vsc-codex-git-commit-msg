@@ -4,14 +4,14 @@ Generate clean, conventional commit messages from your current Git diff directly
 
 ## Why this extension
 
-Writing good commit messages takes context switching. This extension reads your Git changes, asks Codex to propose a concise single-line message, and inserts it where you already commit.
+Writing good commit messages takes context switching. This extension reads your Git changes, asks Codex to propose a concise conventional commit subject with an optional short bullet-list body, and inserts it where you already commit.
 
 ## Features
 
 - Generates a commit message from current Git changes.
 - Works from Source Control title action and Command Palette.
 - Inserts output directly into the SCM commit input box.
-- Uses conventional commit style (`feat`, `fix`, `chore`, etc.).
+- Uses conventional commit style (`feat`, `fix`, `chore`, etc.) with an optional concise bullet-list body.
 - Gracefully falls back to a safe generic message if Codex CLI is unavailable.
 
 ## Requirements
@@ -87,12 +87,18 @@ This project currently does not include automated tests. The expected validation
 2. Open a Git repository with staged changes.
 3. Run `Codex: Generate Commit Message`.
 4. Confirm the generated message is inserted into the SCM input box.
-5. Change settings under `codexgit.*` and verify:
+5. Verify the output format:
+   - subject is the first line
+   - body is optional
+   - when body exists, there is one blank line between subject and body
+   - each body line starts with `- `
+   - body is no more than 7 bullet lines
+6. Change settings under `codexgit.*` and verify:
    - `diffMode = stagedOnly` only considers staged diff
    - `diffMode = stagedAndUnstaged` includes both diff sections
    - `model` is passed through to Codex when set
    - `reasoningEffort` changes the Codex override value
-6. Temporarily make `codex` unavailable and confirm the fallback message still works.
+7. Temporarily make `codex` unavailable and confirm the fallback message still works.
 
 ## Packaging
 
@@ -134,10 +140,11 @@ Open the Source Control view and click the sparkle button in the title bar to ru
 ## How it works
 
 1. Reads staged changes by default, or both staged and unstaged changes when configured.
-2. Builds a strict prompt for a single-line conventional commit message.
+2. Builds a strict prompt for a conventional commit subject with an optional short bullet-list body.
 3. Runs `codex exec`, applying configured `model` and `reasoning effort` overrides when present.
-4. Writes the result to the SCM input.
-5. If Codex is unavailable, falls back to:
+4. Normalizes the result into `subject` or `subject + blank line + bullet list`, with the body capped at 7 bullet lines.
+5. Writes the result to the SCM input.
+6. If Codex is unavailable, falls back to:
    - `chore: update <file>` for one file
    - `chore: update <N> files` for multiple files
    - `chore: update repository` when no file details are available
