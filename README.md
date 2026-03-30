@@ -34,13 +34,20 @@ This extension adds the following VS Code settings:
   - Options:
     - `stagedOnly`: only sends staged diff content to Codex
     - `stagedAndUnstaged`: sends both staged and unstaged diff content
-- `codexgit.model`
+- `codexgit.commitMessage.model`
   - Default: empty
-  - When set, passed to Codex as `--model <value>`
-- `codexgit.reasoningEffort`
+  - When set, passed to Codex as `--model <value>` for commit message generation
+- `codexgit.commitMessage.reasoningEffort`
   - Default: `medium`
   - Options: `low`, `medium`, `high`, `xhigh`
-  - Passed to Codex as `-c model_reasoning_effort="..."`
+  - Passed to Codex as `-c model_reasoning_effort="..."` for commit message generation
+- `codexgit.prSummary.model`
+  - Default: empty
+  - When set, passed to Codex as `--model <value>` for PR summary generation
+- `codexgit.prSummary.reasoningEffort`
+  - Default: `medium`
+  - Options: `low`, `medium`, `high`, `xhigh`
+  - Passed to Codex as `-c model_reasoning_effort="..."` for PR summary generation
 
 ## Development
 
@@ -106,8 +113,10 @@ This project currently does not include automated tests. The expected validation
 10. Change settings under `codexgit.*` and verify:
    - `diffMode = stagedOnly` only considers staged diff
    - `diffMode = stagedAndUnstaged` includes both diff sections
-   - `model` is passed through to Codex when set
-   - `reasoningEffort` changes the Codex override value
+   - `commitMessage.model` is passed through to Codex for commit generation when set
+   - `commitMessage.reasoningEffort` changes the commit-generation override value
+   - `prSummary.model` is passed through to Codex for PR summary generation when set
+   - `prSummary.reasoningEffort` changes the PR-summary override value
 11. Temporarily make `codex` unavailable and confirm the fallback commit message and fallback PR summary still work.
 
 ## Packaging
@@ -157,7 +166,7 @@ Open the Source Control view and click:
 
 1. Reads staged changes by default, or both staged and unstaged changes when configured.
 2. Builds a strict prompt for a conventional commit subject with an optional short bullet-list body.
-3. Runs `codex exec`, applying configured `model` and `reasoning effort` overrides when present.
+3. Runs `codex exec`, applying the feature-specific `model` and `reasoning effort` overrides when present.
 4. Normalizes the result into `subject` or `subject + blank line + bullet list`, with the body capped at 7 bullet lines.
 5. Writes the result to the SCM input.
 6. If Codex is unavailable, falls back to:

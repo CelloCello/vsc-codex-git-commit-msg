@@ -71,12 +71,20 @@ function normalizeReasoningEffort(value) {
             return defaultReasoningEffort;
     }
 }
+function getGenerationSettings(config, settingsKey) {
+    const model = config.get(`${settingsKey}.model`)?.trim() ?? "";
+    const reasoningEffort = normalizeReasoningEffort(config.get(`${settingsKey}.reasoningEffort`));
+    return {
+        model,
+        reasoningEffort,
+    };
+}
 function getExtensionSettings() {
     const config = vscode.workspace.getConfiguration(configurationSection);
     return {
         diffMode: normalizeDiffMode(config.get("diffMode")),
-        model: config.get("model")?.trim() ?? "",
-        reasoningEffort: normalizeReasoningEffort(config.get("reasoningEffort")),
+        commitMessage: getGenerationSettings(config, "commitMessage"),
+        prSummary: getGenerationSettings(config, "prSummary"),
     };
 }
 function stripOuterCodeFence(rawText) {
@@ -238,18 +246,17 @@ async function getGitDir(cwd) {
         maxBuffer: 64 * 1024,
     });
 }
-async function runCodexPrompt(cwd, prompt, outputPrefix) {
-    const settings = getExtensionSettings();
+async function runCodexPrompt(cwd, prompt, outputPrefix, generationSettings) {
     const codexCandidates = await resolveCodexCandidates(cwd);
     const gitDir = await getGitDir(cwd);
     const outputFile = path.join(gitDir, `.${outputPrefix}-${Date.now()}.txt`);
     for (const codexPath of codexCandidates) {
         try {
             const codexArgs = ["exec", "--skip-git-repo-check", "-C", cwd, "--output-last-message", outputFile];
-            if (settings.model) {
-                codexArgs.push("--model", settings.model);
+            if (generationSettings.model) {
+                codexArgs.push("--model", generationSettings.model);
             }
-            codexArgs.push("-c", `model_reasoning_effort="${settings.reasoningEffort}"`, prompt);
+            codexArgs.push("-c", `model_reasoning_effort="${generationSettings.reasoningEffort}"`, prompt);
             await runCommand(codexPath, codexArgs, {
                 cwd,
                 encoding: "utf8",
@@ -442,7 +449,7 @@ function buildCommitFallback(changedFiles) {
 async function generateCommitMessage(cwd) {
     const settings = getExtensionSettings();
     const gitDiff = await getGitDiffContext(cwd, settings.diffMode);
-    const rawMessage = await runCodexPrompt(cwd, buildCommitPrompt(gitDiff), "aibar-commit-message");
+    const rawMessage = await runCodexPrompt(cwd, buildCommitPrompt(gitDiff), "aibar-commit-message", settings.commitMessage);
     const message = normalizeCommitMessage(rawMessage);
     if (message) {
         return message;
@@ -603,10 +610,11 @@ async function promptForBranchPurpose() {
 }
 async function generatePrSummary(cwd, branchPurpose) {
     const branchContext = await resolveBranchDiffContext(cwd);
+    const settings = getExtensionSettings();
     if (!branchContext.diff.trim() && branchContext.changedFiles.length === 0) {
         return buildNoChangesPrSummary(branchContext, branchPurpose);
     }
-    const rawSummary = await runCodexPrompt(cwd, buildPrSummaryPrompt(branchContext, branchPurpose), "aibar-pr-summary");
+    const rawSummary = await runCodexPrompt(cwd, buildPrSummaryPrompt(branchContext, branchPurpose), "aibar-pr-summary", settings.prSummary);
     const summary = normalizePrSummary(rawSummary);
     return summary || buildPrSummaryFallback(branchContext, branchPurpose);
 }

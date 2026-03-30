@@ -106,13 +106,13 @@
             "Include both staged and unstaged changes."
           ]
         },
-        "codexgit.model": {
+        "codexgit.commitMessage.model": {
           "type": "string",
-          "default": "gpt-5.4",
+          "default": "",
           "scope": "resource",
-          "markdownDescription": "Optional Codex model override. Leave empty to use the Codex CLI default configuration."
+          "markdownDescription": "Optional Codex model override for commit message generation. Leave empty to use the Codex CLI default configuration."
         },
-        "codexgit.reasoningEffort": {
+        "codexgit.commitMessage.reasoningEffort": {
           "type": "string",
           "enum": [
             "low",
@@ -122,7 +122,25 @@
           ],
           "default": "medium",
           "scope": "resource",
-          "markdownDescription": "Reasoning effort passed to Codex via `model_reasoning_effort`."
+          "markdownDescription": "Reasoning effort for commit message generation, passed to Codex via `model_reasoning_effort`."
+        },
+        "codexgit.prSummary.model": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "markdownDescription": "Optional Codex model override for PR summary generation. Leave empty to use the Codex CLI default configuration."
+        },
+        "codexgit.prSummary.reasoningEffort": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
+          "default": "medium",
+          "scope": "resource",
+          "markdownDescription": "Reasoning effort for PR summary generation, passed to Codex via `model_reasoning_effort`."
         }
       }
     }
