@@ -121,7 +121,43 @@ function normalizeCommitMessage(rawMessage) {
         ? `${subject}\n\n${bodyLines.join("\n")}`
         : subject;
 }
-function normalizePrSummary(rawSummary) {
+function normalizeSentence(text) {
+    const trimmed = text.trim().replace(/^[-*+]\s+/, "").replace(/\s+/g, " ");
+    if (!trimmed) {
+        return "";
+    }
+    const withoutTrailingPunctuation = trimmed.replace(/[.;:,]+$/, "");
+    return `${withoutTrailingPunctuation.charAt(0).toUpperCase()}${withoutTrailingPunctuation.slice(1)}.`;
+}
+function buildSummaryOverviewFromBody(summaryBody, branchContext) {
+    const bulletLines = summaryBody
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => /^[-*+]\s+/.test(line))
+        .map((line) => line.replace(/^[-*+]\s+/, "").trim())
+        .filter((line) => line.length > 0);
+    const primaryChange = bulletLines.length > 0 ? normalizeSentence(bulletLines[0]) : "";
+    if (primaryChange) {
+        return primaryChange;
+    }
+    return buildSummaryOverview(branchContext);
+}
+function ensureSummaryOverview(summaryBody, branchContext) {
+    const trimmedBody = summaryBody.trim();
+    const overview = buildSummaryOverviewFromBody(trimmedBody, branchContext);
+    if (!trimmedBody) {
+        return overview;
+    }
+    const firstContentLine = trimmedBody
+        .split("\n")
+        .map((line) => line.trim())
+        .find((line) => line.length > 0);
+    if (!firstContentLine || /^[-*+]\s+/.test(firstContentLine)) {
+        return `${overview}\n\n${trimmedBody}`;
+    }
+    return trimmedBody;
+}
+function normalizePrSummary(rawSummary, branchContext, branchPurpose) {
     const summary = stripOuterCodeFence(rawSummary);
     if (!summary) {
         return "";
@@ -147,9 +183,10 @@ function normalizePrSummary(rawSummary) {
         const testingSection = parsedSections.find((section) => section.heading === "## Testing");
         const notesSection = parsedSections.find((section) => section.heading === "## Notes");
         if (summarySection && testingSection) {
+            const resolvedSummaryBody = ensureSummaryOverview(summarySection.body, branchContext);
             const sanitizedSections = [
                 summarySection.heading,
-                summarySection.body,
+                resolvedSummaryBody,
                 "",
                 testingSection.heading,
                 testingSection.body || "- Not run",
@@ -171,8 +208,11 @@ function normalizePrSummary(rawSummary) {
     if (bullets.length === 0) {
         return "";
     }
+    const summaryOverview = buildSummaryOverviewFromBody(normalized, branchContext);
     return [
         "## Summary",
+        summaryOverview,
+        "",
         ...bullets,
         "",
         "## Testing",
@@ -374,6 +414,9 @@ ${branchContext.diff || "No git diff available."}`, maxContextChars);
     return `You are an AI programming assistant helping a software developer write a pull request summary for the current branch.
 Use only the committed branch diff and the branch context below to write the summary.
 The optional purpose text is supporting context only and must not override, extend, or rationalize facts that are not present in the diff.
+The purpose text may contain intent, instructions, or preferences such as output language.
+Use it only when it helps produce a better summary that still matches the diff.
+Do not quote or mechanically restate the purpose text in the overview.
 If the purpose text conflicts with the diff, ignore the purpose text and follow the diff.
 
 ${branchPurposeSection}# Output format
@@ -381,8 +424,9 @@ Return Markdown only.
 Use the following section headings exactly as written:
 
 ## Summary
-- start with a short 1 to 2 sentence overview that explains the branch purpose in reviewer-friendly terms
-- ground that overview in the diff; use the purpose text only when it is consistent with the code changes
+- start with a short 1 to 2 sentence overview that explains the branch purpose based on the actual code changes
+- if purpose text is provided, use it only to refine or complete that overview when it matches the diff
+- do not simply restate the purpose text without connecting it to the branch changes
 - write 2 to 5 bullets describing the most important code changes
 - prioritize reviewer-relevant impact such as behavior changes, interface changes, dependencies, risks, and scope
 - avoid a file-by-file changelog unless naming a file clearly helps the reviewer
@@ -412,10 +456,7 @@ ${context}
   Now generate the PR summary.
 `;
 }
-function buildSummaryOverview(branchContext, branchPurpose) {
-    if (branchPurpose.trim()) {
-        return `This branch is intended to ${branchPurpose.trim().replace(/\.$/, "")}.`;
-    }
+function buildSummaryOverview(branchContext) {
     return `This branch updates \`${branchContext.currentBranch}\` relative to \`${branchContext.baseBranch}\`.`;
 }
 async function getChangedFilesFromStatus(cwd) {
@@ -552,7 +593,7 @@ async function resolveBranchDiffContext(cwd) {
     };
 }
 function buildPrSummaryFallback(branchContext, branchPurpose) {
-    const summaryOverview = buildSummaryOverview(branchContext, branchPurpose);
+    const summaryOverview = buildSummaryOverview(branchContext);
     const summaryLines = [
         `- Summarize \`${branchContext.currentBranch}\` relative to \`${branchContext.baseBranch}\`.`,
     ];
@@ -579,7 +620,7 @@ function buildPrSummaryFallback(branchContext, branchPurpose) {
     ].join("\n");
 }
 function buildNoChangesPrSummary(branchContext, branchPurpose) {
-    const summaryOverview = buildSummaryOverview(branchContext, branchPurpose);
+    const summaryOverview = buildSummaryOverview(branchContext);
     const summaryLines = [
         `- No committed branch changes found between \`${branchContext.currentBranch}\` and \`${branchContext.baseBranch}\`.`,
     ];
@@ -615,7 +656,7 @@ async function generatePrSummary(cwd, branchPurpose) {
         return buildNoChangesPrSummary(branchContext, branchPurpose);
     }
     const rawSummary = await runCodexPrompt(cwd, buildPrSummaryPrompt(branchContext, branchPurpose), "aibar-pr-summary", settings.prSummary);
-    const summary = normalizePrSummary(rawSummary);
+    const summary = normalizePrSummary(rawSummary, branchContext, branchPurpose);
     return summary || buildPrSummaryFallback(branchContext, branchPurpose);
 }
 const messages = {
