@@ -36,14 +36,31 @@
         "command": "codexgit.generateCommitMessage",
         "title": "Codex: Generate Commit Message",
         "icon": "$(sparkle)"
+      },
+      {
+        "command": "codexgit.generateCommitMessageProcessing",
+        "title": "Codex: Generating Commit Message",
+        "icon": "$(sync~spin)",
+        "enablement": "false"
       }
     ],
     "menus": {
       "scm/title": [
         {
           "command": "codexgit.generateCommitMessage",
-          "when": "scmProvider == git",
+          "when": "scmProvider == git && !codexgit.isGeneratingCommitMessage",
           "group": "navigation@100"
+        },
+        {
+          "command": "codexgit.generateCommitMessageProcessing",
+          "when": "scmProvider == git && codexgit.isGeneratingCommitMessage",
+          "group": "navigation@100"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "codexgit.generateCommitMessageProcessing",
+          "when": "false"
         }
       ]
     },

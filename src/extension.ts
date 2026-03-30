@@ -27,6 +27,7 @@ const configurationSection = "codexgit";
 const defaultDiffMode = "stagedOnly";
 const defaultReasoningEffort = "medium";
 const maxCommitBodyLines = 7;
+const generatingContextKey = "codexgit.isGeneratingCommitMessage";
 
 type DiffMode = "stagedOnly" | "stagedAndUnstaged";
 type ReasoningEffort = "low" | "medium" | "high" | "xhigh";
@@ -343,15 +344,31 @@ const messages = {
 export function activate(context: vscode.ExtensionContext): void {
   const output = vscode.window.createOutputChannel('codex commit gen');
   const statusSpinner = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 1000);
+  let isGenerating = false;
+  const setGeneratingState = async (value: boolean): Promise<void> => {
+    isGenerating = value;
+    await vscode.commands.executeCommand("setContext", generatingContextKey, value);
+  };
+
   context.subscriptions.push(output, statusSpinner);
+  void setGeneratingState(false);
+
+  const processingDisposable = vscode.commands.registerCommand("codexgit.generateCommitMessageProcessing", async () => {
+    return;
+  });
 
   const disposable = vscode.commands.registerCommand("codexgit.generateCommitMessage", async (repositoryContext?: unknown) => {
+    if (isGenerating) {
+      return;
+    }
+
     const repository = await getRepositoryFromContext(repositoryContext);
     if (!repository) {
       vscode.window.showErrorMessage("No git repository is available.");
       return;
     }
 
+    await setGeneratingState(true);
     statusSpinner.text = messages.status.processing();
     statusSpinner.show();
 
@@ -365,12 +382,13 @@ export function activate(context: vscode.ExtensionContext): void {
       const reason = error instanceof Error ? error.message : "Unknown error";
       vscode.window.showErrorMessage(messages.errors.failed(reason));
     } finally {
+      await setGeneratingState(false);
       statusSpinner.hide();
       statusSpinner.text = '';
     }
   })
 
-  context.subscriptions.push(disposable);
+  context.subscriptions.push(disposable, processingDisposable);
 }
 
 export function deactivate(): void { }

@@ -10,6 +10,7 @@ const configurationSection = "codexgit";
 const defaultDiffMode = "stagedOnly";
 const defaultReasoningEffort = "medium";
 const maxCommitBodyLines = 7;
+const generatingContextKey = "codexgit.isGeneratingCommitMessage";
 const commitSubjectPattern = /^(feat|fix|refactor|perf|docs|test|build|ci|chore|style)(\([^)]+\))?:\s+\S/;
 async function runCommand(file, args, options) {
     return new Promise((resolve, reject) => {
@@ -281,13 +282,26 @@ const messages = {
 function activate(context) {
     const output = vscode.window.createOutputChannel('codex commit gen');
     const statusSpinner = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 1000);
+    let isGenerating = false;
+    const setGeneratingState = async (value) => {
+        isGenerating = value;
+        await vscode.commands.executeCommand("setContext", generatingContextKey, value);
+    };
     context.subscriptions.push(output, statusSpinner);
+    void setGeneratingState(false);
+    const processingDisposable = vscode.commands.registerCommand("codexgit.generateCommitMessageProcessing", async () => {
+        return;
+    });
     const disposable = vscode.commands.registerCommand("codexgit.generateCommitMessage", async (repositoryContext) => {
+        if (isGenerating) {
+            return;
+        }
         const repository = await getRepositoryFromContext(repositoryContext);
         if (!repository) {
             vscode.window.showErrorMessage("No git repository is available.");
             return;
         }
+        await setGeneratingState(true);
         statusSpinner.text = messages.status.processing();
         statusSpinner.show();
         try {
@@ -302,11 +316,12 @@ function activate(context) {
             vscode.window.showErrorMessage(messages.errors.failed(reason));
         }
         finally {
+            await setGeneratingState(false);
             statusSpinner.hide();
             statusSpinner.text = '';
         }
     });
-    context.subscriptions.push(disposable);
+    context.subscriptions.push(disposable, processingDisposable);
 }
 function deactivate() { }
 //# sourceMappingURL=extension.js.map
