@@ -1,18 +1,21 @@
 # Codex Git Commit Message Generator
 
-Generate clean, conventional commit messages from your current Git diff directly in the VS Code Source Control input box.
+Generate clean commit messages and PR summaries from Git context directly inside VS Code.
 
 ## Why this extension
 
-Writing good commit messages takes context switching. This extension reads your Git changes, asks Codex to propose a concise conventional commit subject with an optional short bullet-list body, and inserts it where you already commit.
+Writing good commit messages and PR descriptions takes context switching. This extension reads your Git changes, asks Codex for a concise result, then either fills the SCM input box or opens a new untitled Markdown document for a PR summary.
 
 ## Features
 
 - Generates a commit message from current Git changes.
-- Works from Source Control title action and Command Palette.
-- Inserts output directly into the SCM commit input box.
+- Generates a PR summary from the current branch relative to an auto-detected base branch.
+- Works from Source Control title actions and Command Palette.
+- Inserts commit messages directly into the SCM input box.
+- Opens PR summaries in a new untitled Markdown editor.
 - Uses conventional commit style (`feat`, `fix`, `chore`, etc.) with an optional concise bullet-list body.
-- Gracefully falls back to a safe generic message if Codex CLI is unavailable.
+- Prompts for an optional branch-purpose note before generating a PR summary.
+- Gracefully falls back to deterministic output if Codex CLI is unavailable.
 
 ## Requirements
 
@@ -20,7 +23,7 @@ Writing good commit messages takes context switching. This extension reads your 
 - Git available in your shell
 - Codex CLI (`codex`) available in `PATH` for AI-generated messages
 
-If Codex CLI is not found or fails, the extension still returns a fallback message based on changed files.
+If Codex CLI is not found or fails, the extension still returns fallback content based on changed files.
 
 ## Settings
 
@@ -77,7 +80,7 @@ The compiled extension entrypoint is `out/extension.js`.
 2. Run `npm install`.
 3. Run `npm run compile` once, or keep `npm run watch` running while developing.
 4. Press `F5` to launch an Extension Development Host window.
-5. In the new window, open a Git repository and test the `Codex: Generate Commit Message` command from Source Control or Command Palette.
+5. In the new window, open a Git repository and test the `Codex: Generate Commit Message` and `Codex: Generate PR Summary` commands from Source Control or Command Palette.
 
 ## Testing
 
@@ -93,12 +96,19 @@ This project currently does not include automated tests. The expected validation
    - when body exists, there is one blank line between subject and body
    - each body line starts with `- `
    - body is no more than 7 bullet lines
-6. Change settings under `codexgit.*` and verify:
+6. Run `Codex: Generate PR Summary`.
+7. Confirm an untitled Markdown editor opens with `## Summary` and `## Testing` sections.
+8. Verify the branch-purpose input box:
+   - accepts text
+   - allows empty submission
+   - cancels without opening a document
+9. Confirm PR summary generation uses committed branch changes relative to the detected base branch, not unstaged working tree edits.
+10. Change settings under `codexgit.*` and verify:
    - `diffMode = stagedOnly` only considers staged diff
    - `diffMode = stagedAndUnstaged` includes both diff sections
    - `model` is passed through to Codex when set
    - `reasoningEffort` changes the Codex override value
-7. Temporarily make `codex` unavailable and confirm the fallback message still works.
+11. Temporarily make `codex` unavailable and confirm the fallback commit message and fallback PR summary still work.
 
 ## Packaging
 
@@ -120,22 +130,28 @@ npm run publish
 
 ## Source Control title button
 
-Open the Source Control view and click the sparkle button in the title bar to run `Generate Commit Message` and fill the commit input automatically.
+Open the Source Control view and click:
+
+- the sparkle button to run `Generate Commit Message` and fill the commit input automatically
+- the pull-request button to run `Generate PR Summary` and open a new untitled Markdown editor
 
 ![Source Control title button usage](resources/how-to.png)
 
 ## Usage
 
 1. Open a Git repository in VS Code.
-2. Make staged changes, or switch `codexgit.diffMode` if you also want unstaged changes included.
+2. Make staged changes, or switch `codexgit.diffMode` if you also want unstaged changes included for commit-message generation.
 3. Run `Generate Commit Message`:
    - Source Control view title action, or
    - Command Palette (`Cmd/Ctrl+Shift+P`)
-4. Review and commit.
+4. Run `Generate PR Summary` when you want a PR-style summary for the committed branch delta against the detected base branch.
+5. Optionally add a short branch-purpose note in the input box.
+6. Review the generated untitled Markdown document or commit message.
 
 ## Command
 
 - `Generate Commit Message` (`codexgit.generateCommitMessage`)
+- `Generate PR Summary` (`codexgit.generatePrSummary`)
 
 ## How it works
 
@@ -149,6 +165,14 @@ Open the Source Control view and click the sparkle button in the title bar to ru
    - `chore: update <N> files` for multiple files
    - `chore: update repository` when no file details are available
 
+For PR summaries, the extension:
+
+1. Detects the current branch and tries to resolve a base branch from upstream, `origin/HEAD`, or `main`/`master`/`develop`.
+2. Computes the committed branch diff from `merge-base(base, HEAD)..HEAD`.
+3. Prompts for an optional branch-purpose note and sends that as supporting context to Codex.
+4. Opens the result in a new untitled Markdown editor.
+5. Falls back to a deterministic Markdown summary when Codex is unavailable or returns unusable output.
+
 ## Troubleshooting
 
 - `No git repository is available`
@@ -157,6 +181,8 @@ Open the Source Control view and click the sparkle button in the title bar to ru
   - Ensure `codex` is installed and reachable from terminal (`command -v codex`).
 - Empty or unexpected message
   - Check repository diff state and retry after staging relevant changes.
+- `Unable to detect a git remote` or `Unable to detect a base branch`
+  - Ensure the repository has a remote configured and that `origin/HEAD`, `main`, `master`, or `develop` exists locally or on the remote.
 
 ## License
 

@@ -3,7 +3,7 @@
   "displayName": "Codex Git Commit Message Generator",
   "version": "0.0.3",
   "publisher": "sero",
-  "description": "Generate commit messages from git diff directly in the SCM input box.",
+  "description": "Generate commit messages and PR summaries from Git context inside VS Code.",
   "categories": [
     "SCM Providers",
     "Other"
@@ -42,24 +42,49 @@
         "title": "Codex: Generating Commit Message",
         "icon": "$(sync~spin)",
         "enablement": "false"
+      },
+      {
+        "command": "codexgit.generatePrSummary",
+        "title": "Codex: Generate PR Summary",
+        "icon": "$(git-pull-request)"
+      },
+      {
+        "command": "codexgit.generatePrSummaryProcessing",
+        "title": "Codex: Generating PR Summary",
+        "icon": "$(sync~spin)",
+        "enablement": "false"
       }
     ],
     "menus": {
       "scm/title": [
         {
           "command": "codexgit.generateCommitMessage",
-          "when": "scmProvider == git && !codexgit.isGeneratingCommitMessage",
+          "when": "scmProvider == git && !codexgit.isGenerating",
           "group": "navigation@100"
+        },
+        {
+          "command": "codexgit.generatePrSummary",
+          "when": "scmProvider == git && !codexgit.isGenerating",
+          "group": "navigation@101"
         },
         {
           "command": "codexgit.generateCommitMessageProcessing",
           "when": "scmProvider == git && codexgit.isGeneratingCommitMessage",
           "group": "navigation@100"
+        },
+        {
+          "command": "codexgit.generatePrSummaryProcessing",
+          "when": "scmProvider == git && codexgit.isGeneratingPrSummary",
+          "group": "navigation@101"
         }
       ],
       "commandPalette": [
         {
           "command": "codexgit.generateCommitMessageProcessing",
+          "when": "false"
+        },
+        {
+          "command": "codexgit.generatePrSummaryProcessing",
           "when": "false"
         }
       ]

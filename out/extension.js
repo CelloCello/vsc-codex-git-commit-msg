@@ -10,7 +10,10 @@ const configurationSection = "codexgit";
 const defaultDiffMode = "stagedOnly";
 const defaultReasoningEffort = "medium";
 const maxCommitBodyLines = 7;
-const generatingContextKey = "codexgit.isGeneratingCommitMessage";
+const maxContextChars = 12000;
+const isGeneratingContextKey = "codexgit.isGenerating";
+const generatingCommitContextKey = "codexgit.isGeneratingCommitMessage";
+const generatingPrSummaryContextKey = "codexgit.isGeneratingPrSummary";
 const commitSubjectPattern = /^(feat|fix|refactor|perf|docs|test|build|ci|chore|style)(\([^)]+\))?:\s+\S/;
 async function runCommand(file, args, options) {
     return new Promise((resolve, reject) => {
@@ -22,6 +25,37 @@ async function runCommand(file, args, options) {
             resolve(stdout.trim());
         });
     });
+}
+function gitCommandOptions(cwd, overrides) {
+    return {
+        cwd,
+        encoding: "utf8",
+        timeout: overrides?.timeout ?? 15000,
+        maxBuffer: overrides?.maxBuffer ?? 4 * 1024 * 1024,
+    };
+}
+async function runGit(cwd, args, overrides) {
+    return runCommand("git", args, gitCommandOptions(cwd, overrides));
+}
+async function tryRunGit(cwd, args, overrides) {
+    try {
+        return await runGit(cwd, args, overrides);
+    }
+    catch {
+        return undefined;
+    }
+}
+async function gitRefExists(cwd, ref) {
+    try {
+        await runGit(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], {
+            timeout: 5000,
+            maxBuffer: 64 * 1024,
+        });
+        return true;
+    }
+    catch {
+        return false;
+    }
 }
 function normalizeDiffMode(value) {
     return value === "stagedAndUnstaged" ? value : defaultDiffMode;
@@ -45,12 +79,18 @@ function getExtensionSettings() {
         reasoningEffort: normalizeReasoningEffort(config.get("reasoningEffort")),
     };
 }
+function stripOuterCodeFence(rawText) {
+    const text = rawText.replace(/\r\n?/g, "\n").trim();
+    const fencedMatch = text.match(/^```[\w-]*\n([\s\S]*?)\n```$/);
+    return fencedMatch ? fencedMatch[1].trim() : text;
+}
+function clipText(text, maxChars) {
+    return text.length > maxChars
+        ? `${text.slice(0, maxChars)}\n\n[context truncated]`
+        : text;
+}
 function normalizeCommitMessage(rawMessage) {
-    const message = rawMessage
-        .replace(/\r\n?/g, "\n")
-        .replace(/^```[\w-]*\n?/, "")
-        .replace(/\n?```$/, "")
-        .trim();
+    const message = stripOuterCodeFence(rawMessage);
     if (!message) {
         return "";
     }
@@ -73,6 +113,38 @@ function normalizeCommitMessage(rawMessage) {
         ? `${subject}\n\n${bodyLines.join("\n")}`
         : subject;
 }
+function normalizePrSummary(rawSummary) {
+    const summary = stripOuterCodeFence(rawSummary);
+    if (!summary) {
+        return "";
+    }
+    const normalized = summary
+        .split("\n")
+        .map((line) => line.trimEnd())
+        .join("\n")
+        .trim();
+    if (/^##\s+Summary\b/m.test(normalized) && /^##\s+Testing\b/m.test(normalized)) {
+        return normalized;
+    }
+    const bullets = normalized
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0)
+        .map((line) => line.replace(/^[-*+]\s+/, "").trim())
+        .filter((line) => line.length > 0)
+        .slice(0, 8)
+        .map((line) => `- ${line}`);
+    if (bullets.length === 0) {
+        return "";
+    }
+    return [
+        "## Summary",
+        ...bullets,
+        "",
+        "## Testing",
+        "- Not run",
+    ].join("\n");
+}
 async function getRepositoryFromContext(contextArg) {
     if (contextArg &&
         typeof contextArg === "object" &&
@@ -94,24 +166,14 @@ async function getGitDiffContext(cwd, diffMode) {
     let stagedDiff = "";
     let unstagedDiff = "";
     try {
-        stagedDiff = await runCommand("git", ["diff", "--cached", "--no-color"], {
-            cwd,
-            encoding: "utf8",
-            timeout: 15000,
-            maxBuffer: 4 * 1024 * 1024,
-        });
+        stagedDiff = await runGit(cwd, ["diff", "--cached", "--no-color"]);
     }
     catch {
         // Ignore and continue.
     }
     if (diffMode === "stagedAndUnstaged") {
         try {
-            unstagedDiff = await runCommand("git", ["diff", "--no-color"], {
-                cwd,
-                encoding: "utf8",
-                timeout: 15000,
-                maxBuffer: 4 * 1024 * 1024,
-            });
+            unstagedDiff = await runGit(cwd, ["diff", "--no-color"]);
         }
         catch {
             // Ignore and continue.
@@ -126,14 +188,72 @@ async function getGitDiffContext(cwd, diffMode) {
     }
     return sections.length > 0 ? sections.join("\n\n") : "No git diff available.";
 }
-async function generateCommitMessage(cwd) {
+async function resolveCodexCandidates(cwd) {
+    const candidates = ["codex", "/opt/homebrew/bin/codex", "/usr/local/bin/codex"];
+    try {
+        const resolved = await runCommand("zsh", ["-lc", "command -v codex || true"], {
+            cwd,
+            encoding: "utf8",
+            timeout: 5000,
+            maxBuffer: 64 * 1024,
+        });
+        if (resolved) {
+            candidates.unshift(resolved.split("\n")[0].trim());
+        }
+    }
+    catch {
+        // Fall back to static candidate paths.
+    }
+    return Array.from(new Set(candidates.filter((candidate) => candidate.length > 0)));
+}
+async function getGitDir(cwd) {
+    return runGit(cwd, ["rev-parse", "--absolute-git-dir"], {
+        timeout: 5000,
+        maxBuffer: 64 * 1024,
+    });
+}
+async function runCodexPrompt(cwd, prompt, outputPrefix) {
     const settings = getExtensionSettings();
-    const gitDiff = await getGitDiffContext(cwd, settings.diffMode);
-    const maxDiffChars = 12000;
-    const clippedDiff = gitDiff.length > maxDiffChars
-        ? `${gitDiff.slice(0, maxDiffChars)}\n\n[diff truncated]`
-        : gitDiff;
-    const prompt = `You are an AI programming assistant helping a software developer write the best git commit message for their code changes.
+    const codexCandidates = await resolveCodexCandidates(cwd);
+    const gitDir = await getGitDir(cwd);
+    const outputFile = path.join(gitDir, `.${outputPrefix}-${Date.now()}.txt`);
+    for (const codexPath of codexCandidates) {
+        try {
+            const codexArgs = ["exec", "--skip-git-repo-check", "-C", cwd, "--output-last-message", outputFile];
+            if (settings.model) {
+                codexArgs.push("--model", settings.model);
+            }
+            codexArgs.push("-c", `model_reasoning_effort="${settings.reasoningEffort}"`, prompt);
+            await runCommand(codexPath, codexArgs, {
+                cwd,
+                encoding: "utf8",
+                timeout: 120000,
+                maxBuffer: 1024 * 1024,
+            });
+            if (!fs.existsSync(outputFile)) {
+                continue;
+            }
+            return fs.readFileSync(outputFile, "utf8");
+        }
+        catch {
+            // Try the next available codex binary.
+        }
+        finally {
+            if (fs.existsSync(outputFile)) {
+                try {
+                    fs.unlinkSync(outputFile);
+                }
+                catch {
+                    // Ignore cleanup errors.
+                }
+            }
+        }
+    }
+    return "";
+}
+function buildCommitPrompt(gitDiff) {
+    const clippedDiff = clipText(gitDiff, maxContextChars);
+    return `You are an AI programming assistant helping a software developer write the best git commit message for their code changes.
 You excel at interpreting the purpose behind code changes and producing succinct commit messages that follow repository conventions.
 
 # First, think step-by-step:
@@ -193,75 +313,80 @@ ${clippedDiff}
 
 Now generate a commit message that describes the CODE CHANGES.
 `;
-    // const prompt = `${ruleset}\n\nUse this git diff as the source of truth:\n\n${clippedDiff}`;
-    const codexCandidates = ["codex", "/opt/homebrew/bin/codex", "/usr/local/bin/codex"];
-    const outputFile = path.join(cwd, ".git", `.aibar-commit-message-${Date.now()}.txt`);
-    try {
-        const resolvedCodex = await runCommand("zsh", ["-lc", "command -v codex || true"], {
-            cwd,
-            encoding: "utf8",
-            timeout: 5000,
-            maxBuffer: 64 * 1024,
-        });
-        if (resolvedCodex) {
-            codexCandidates.unshift(resolvedCodex.split("\n")[0].trim());
-        }
+}
+function buildPrSummaryPrompt(branchContext, branchPurpose) {
+    const changedFilesSection = branchContext.changedFiles.length > 0
+        ? branchContext.changedFiles.map((file) => `- ${file}`).join("\n")
+        : "- No committed file changes detected";
+    const commitsSection = branchContext.commits.length > 0
+        ? branchContext.commits.map((commit) => `- ${commit}`).join("\n")
+        : "- No commits ahead of base branch";
+    const branchPurposeSection = branchPurpose.trim()
+        ? `Branch purpose from developer:\n${branchPurpose.trim()}\n\n`
+        : "";
+    const context = clipText(`Current branch: ${branchContext.currentBranch}
+Remote: ${branchContext.remote}
+Base branch: ${branchContext.baseBranch}
+Base ref: ${branchContext.baseRef}
+Merge base: ${branchContext.mergeBase}
+
+Changed files:
+${changedFilesSection}
+
+Commits ahead of base:
+${commitsSection}
+
+Committed branch diff:
+${branchContext.diff || "No git diff available."}`, maxContextChars);
+    return `You are an AI programming assistant helping a software developer write a pull request summary for the current branch.
+Use the committed branch diff as the source of truth. The optional purpose text is supporting context only and must not override the code changes.
+
+${branchPurposeSection}# Output format
+Return Markdown only with these sections:
+
+## Summary
+- concise bullets describing the most important code changes and reviewer-relevant impact
+
+## Testing
+- list tests that were run only when the code changes support that conclusion
+- if the diff does not justify a stronger claim, output exactly "- Not run"
+
+## Notes
+- include this section only when there are reviewer-relevant caveats, follow-ups, or migration concerns
+
+# Output rules
+- do not wrap the response in code fences
+- do not mention files unless they add reviewer value
+- do not invent tests, behavior, or product intent not supported by the diff
+- keep the summary concise and practical for a PR description
+- prefer bullets over paragraphs inside sections
+
+# BRANCH CONTEXT
+${context}
+
+Now generate the PR summary.
+`;
+}
+async function getChangedFilesFromStatus(cwd) {
+    const status = await tryRunGit(cwd, ["status", "--porcelain"], {
+        timeout: 10000,
+        maxBuffer: 1024 * 1024,
+    });
+    if (!status) {
+        return [];
     }
-    catch {
-        // Fall back to static candidate paths.
-    }
-    for (const codexPath of codexCandidates) {
-        try {
-            const codexArgs = ["exec", "--skip-git-repo-check", "-C", cwd, "--output-last-message", outputFile];
-            if (settings.model) {
-                codexArgs.push("--model", settings.model);
-            }
-            codexArgs.push("-c", `model_reasoning_effort="${settings.reasoningEffort}"`, prompt);
-            await runCommand(codexPath, codexArgs, { cwd, encoding: "utf8", timeout: 120000, maxBuffer: 1024 * 1024 });
-            if (!fs.existsSync(outputFile)) {
-                continue;
-            }
-            const message = normalizeCommitMessage(fs.readFileSync(outputFile, "utf8"));
-            if (message) {
-                return message;
-            }
-        }
-        catch {
-            // Try the next available codex binary.
-        }
-        finally {
-            if (fs.existsSync(outputFile)) {
-                try {
-                    fs.unlinkSync(outputFile);
-                }
-                catch {
-                    // Ignore cleanup errors.
-                }
-            }
-        }
-    }
-    let changedFiles = [];
-    try {
-        const status = await runCommand("git", ["status", "--porcelain"], {
-            cwd,
-            encoding: "utf8",
-            timeout: 10000,
-            maxBuffer: 1024 * 1024,
-        });
-        changedFiles = status
-            .split("\n")
-            .map((line) => line.trim())
-            .filter((line) => line.length >= 4)
-            .map((line) => {
-            const filePart = line.slice(3).trim();
-            const renamed = filePart.includes("->") ? filePart.split("->").pop() ?? filePart : filePart;
-            return renamed.trim();
-        })
-            .filter((file) => file.length > 0);
-    }
-    catch {
-        // Ignore and use generic fallback.
-    }
+    return status
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line.length >= 4)
+        .map((line) => {
+        const filePart = line.slice(3).trim();
+        const renamed = filePart.includes("->") ? filePart.split("->").pop() ?? filePart : filePart;
+        return renamed.trim();
+    })
+        .filter((file) => file.length > 0);
+}
+function buildCommitFallback(changedFiles) {
     if (changedFiles.length === 1) {
         return `chore: update ${changedFiles[0]}`;
     }
@@ -270,58 +395,278 @@ Now generate a commit message that describes the CODE CHANGES.
     }
     return "chore: update repository";
 }
+async function generateCommitMessage(cwd) {
+    const settings = getExtensionSettings();
+    const gitDiff = await getGitDiffContext(cwd, settings.diffMode);
+    const rawMessage = await runCodexPrompt(cwd, buildCommitPrompt(gitDiff), "aibar-commit-message");
+    const message = normalizeCommitMessage(rawMessage);
+    if (message) {
+        return message;
+    }
+    return buildCommitFallback(await getChangedFilesFromStatus(cwd));
+}
+async function resolveCurrentBranch(cwd) {
+    const branch = await runGit(cwd, ["branch", "--show-current"], {
+        timeout: 5000,
+        maxBuffer: 64 * 1024,
+    });
+    if (!branch) {
+        throw new Error("Cannot generate a PR summary from a detached HEAD.");
+    }
+    return branch;
+}
+async function resolveRemote(cwd) {
+    const upstream = await tryRunGit(cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], {
+        timeout: 5000,
+        maxBuffer: 64 * 1024,
+    });
+    if (upstream && upstream.includes("/")) {
+        return upstream.split("/")[0].trim();
+    }
+    const remotes = (await tryRunGit(cwd, ["remote"], {
+        timeout: 5000,
+        maxBuffer: 64 * 1024,
+    })) ?? "";
+    const remoteList = remotes
+        .split("\n")
+        .map((remote) => remote.trim())
+        .filter((remote) => remote.length > 0);
+    if (remoteList.includes("origin")) {
+        return "origin";
+    }
+    if (remoteList.length > 0) {
+        return remoteList[0];
+    }
+    throw new Error("Unable to detect a git remote for PR summary generation.");
+}
+async function resolveBaseBranch(cwd, remote) {
+    const remoteHead = await tryRunGit(cwd, ["symbolic-ref", "--quiet", "--short", `refs/remotes/${remote}/HEAD`], {
+        timeout: 5000,
+        maxBuffer: 64 * 1024,
+    });
+    if (remoteHead && remoteHead.startsWith(`${remote}/`)) {
+        const baseBranch = remoteHead.slice(remote.length + 1).trim();
+        if (baseBranch) {
+            return {
+                baseBranch,
+                baseRef: `refs/remotes/${remote}/${baseBranch}`,
+            };
+        }
+    }
+    const branchCandidates = ["main", "master", "develop"];
+    for (const candidate of branchCandidates) {
+        const remoteRef = `refs/remotes/${remote}/${candidate}`;
+        if (await gitRefExists(cwd, remoteRef)) {
+            return { baseBranch: candidate, baseRef: remoteRef };
+        }
+        const localRef = `refs/heads/${candidate}`;
+        if (await gitRefExists(cwd, localRef)) {
+            return { baseBranch: candidate, baseRef: localRef };
+        }
+    }
+    throw new Error(`Unable to detect a base branch for remote "${remote}".`);
+}
+async function resolveBranchDiffContext(cwd) {
+    const currentBranch = await resolveCurrentBranch(cwd);
+    const remote = await resolveRemote(cwd);
+    const { baseBranch, baseRef } = await resolveBaseBranch(cwd, remote);
+    const mergeBase = await runGit(cwd, ["merge-base", baseRef, "HEAD"], {
+        timeout: 10000,
+        maxBuffer: 64 * 1024,
+    });
+    const diff = (await tryRunGit(cwd, ["diff", "--no-color", `${mergeBase}..HEAD`])) ?? "";
+    const changedFilesOutput = (await tryRunGit(cwd, ["diff", "--name-only", `${mergeBase}..HEAD`], {
+        timeout: 10000,
+        maxBuffer: 1024 * 1024,
+    })) ?? "";
+    const commitsOutput = (await tryRunGit(cwd, ["log", "--format=%h %s", `${mergeBase}..HEAD`], {
+        timeout: 10000,
+        maxBuffer: 1024 * 1024,
+    })) ?? "";
+    return {
+        currentBranch,
+        remote,
+        baseBranch,
+        baseRef,
+        mergeBase,
+        diff,
+        changedFiles: changedFilesOutput
+            .split("\n")
+            .map((file) => file.trim())
+            .filter((file) => file.length > 0),
+        commits: commitsOutput
+            .split("\n")
+            .map((commit) => commit.trim())
+            .filter((commit) => commit.length > 0),
+    };
+}
+function buildPrSummaryFallback(branchContext, branchPurpose) {
+    const summaryLines = [
+        `- Summarize \`${branchContext.currentBranch}\` relative to \`${branchContext.baseBranch}\`.`,
+    ];
+    if (branchPurpose.trim()) {
+        summaryLines.push(`- Intended branch goal: ${branchPurpose.trim()}`);
+    }
+    if (branchContext.changedFiles.length > 0) {
+        summaryLines.push(...branchContext.changedFiles.slice(0, 12).map((file) => `- Changed file: \`${file}\``));
+        if (branchContext.changedFiles.length > 12) {
+            summaryLines.push(`- Additional changed files: ${branchContext.changedFiles.length - 12}`);
+        }
+    }
+    else {
+        summaryLines.push("- No committed file changes detected.");
+    }
+    return [
+        "## Summary",
+        ...summaryLines,
+        "",
+        "## Testing",
+        "- Not run",
+        "",
+        "## Notes",
+        `- Base ref: \`${branchContext.baseRef}\``,
+    ].join("\n");
+}
+function buildNoChangesPrSummary(branchContext, branchPurpose) {
+    const summaryLines = [
+        `- No committed branch changes found between \`${branchContext.currentBranch}\` and \`${branchContext.baseBranch}\`.`,
+    ];
+    if (branchPurpose.trim()) {
+        summaryLines.push(`- Intended branch goal: ${branchPurpose.trim()}`);
+    }
+    return [
+        "## Summary",
+        ...summaryLines,
+        "",
+        "## Testing",
+        "- Not run",
+    ].join("\n");
+}
+async function openMarkdownDocument(content) {
+    const document = await vscode.workspace.openTextDocument({
+        language: "markdown",
+        content,
+    });
+    await vscode.window.showTextDocument(document, { preview: false });
+}
+async function promptForBranchPurpose() {
+    return vscode.window.showInputBox({
+        title: "Generate PR Summary",
+        prompt: "Optionally describe the main purpose of this branch",
+        placeHolder: "Example: add PR summary generation to the VS Code extension",
+        ignoreFocusOut: true,
+    });
+}
+async function generatePrSummary(cwd, branchPurpose) {
+    const branchContext = await resolveBranchDiffContext(cwd);
+    if (!branchContext.diff.trim() && branchContext.changedFiles.length === 0) {
+        return buildNoChangesPrSummary(branchContext, branchPurpose);
+    }
+    const rawSummary = await runCodexPrompt(cwd, buildPrSummaryPrompt(branchContext, branchPurpose), "aibar-pr-summary");
+    const summary = normalizePrSummary(rawSummary);
+    return summary || buildPrSummaryFallback(branchContext, branchPurpose);
+}
 const messages = {
     status: {
-        processing: () => '$(sync~spin) Codex: Generating commit message...',
+        processingCommitMessage: () => "$(sync~spin) Codex: Generating commit message...",
+        processingPrSummary: () => "$(sync~spin) Codex: Generating PR summary...",
     },
     errors: {
-        noResult: () => 'No valid commit message was received from Codex.',
-        failed: (e) => (`Failed to run Codex: ${e}`),
-    }
+        noResult: () => "No valid commit message was received from Codex.",
+        failed: (e) => `Failed to run Codex: ${e}`,
+        noRepository: () => "No git repository is available.",
+    },
 };
 function activate(context) {
-    const output = vscode.window.createOutputChannel('codex commit gen');
+    const output = vscode.window.createOutputChannel("codex git gen");
     const statusSpinner = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 1000);
-    let isGenerating = false;
-    const setGeneratingState = async (value) => {
-        isGenerating = value;
-        await vscode.commands.executeCommand("setContext", generatingContextKey, value);
+    let activeGeneration;
+    const setGeneratingState = async (kind) => {
+        activeGeneration = kind;
+        await vscode.commands.executeCommand("setContext", isGeneratingContextKey, Boolean(kind));
+        await vscode.commands.executeCommand("setContext", generatingCommitContextKey, kind === "commitMessage");
+        await vscode.commands.executeCommand("setContext", generatingPrSummaryContextKey, kind === "prSummary");
     };
-    context.subscriptions.push(output, statusSpinner);
-    void setGeneratingState(false);
-    const processingDisposable = vscode.commands.registerCommand("codexgit.generateCommitMessageProcessing", async () => {
-        return;
-    });
-    const disposable = vscode.commands.registerCommand("codexgit.generateCommitMessage", async (repositoryContext) => {
-        if (isGenerating) {
-            return;
-        }
-        const repository = await getRepositoryFromContext(repositoryContext);
-        if (!repository) {
-            vscode.window.showErrorMessage("No git repository is available.");
-            return;
-        }
-        await setGeneratingState(true);
-        statusSpinner.text = messages.status.processing();
+    const showGenerationState = (kind) => {
+        statusSpinner.text = kind === "commitMessage"
+            ? messages.status.processingCommitMessage()
+            : messages.status.processingPrSummary();
         statusSpinner.show();
-        try {
-            const message = await generateCommitMessage(repository.rootUri.fsPath);
-            if (!message) {
-                vscode.window.showErrorMessage(messages.errors.noResult());
-            }
-            repository.inputBox.value = message;
+    };
+    const clearGenerationState = () => {
+        statusSpinner.hide();
+        statusSpinner.text = "";
+    };
+    const withGenerationLock = async (kind, task) => {
+        if (activeGeneration) {
+            return;
         }
-        catch (error) {
-            const reason = error instanceof Error ? error.message : "Unknown error";
-            vscode.window.showErrorMessage(messages.errors.failed(reason));
+        await setGeneratingState(kind);
+        showGenerationState(kind);
+        try {
+            await task();
         }
         finally {
-            await setGeneratingState(false);
-            statusSpinner.hide();
-            statusSpinner.text = '';
+            await setGeneratingState(undefined);
+            clearGenerationState();
         }
+    };
+    context.subscriptions.push(output, statusSpinner);
+    void setGeneratingState(undefined);
+    const commitProcessingDisposable = vscode.commands.registerCommand("codexgit.generateCommitMessageProcessing", async () => {
+        return;
     });
-    context.subscriptions.push(disposable, processingDisposable);
+    const prProcessingDisposable = vscode.commands.registerCommand("codexgit.generatePrSummaryProcessing", async () => {
+        return;
+    });
+    const commitDisposable = vscode.commands.registerCommand("codexgit.generateCommitMessage", async (repositoryContext) => {
+        const repository = await getRepositoryFromContext(repositoryContext);
+        if (!repository) {
+            vscode.window.showErrorMessage(messages.errors.noRepository());
+            return;
+        }
+        await withGenerationLock("commitMessage", async () => {
+            try {
+                const message = await generateCommitMessage(repository.rootUri.fsPath);
+                if (!message) {
+                    vscode.window.showErrorMessage(messages.errors.noResult());
+                    return;
+                }
+                repository.inputBox.value = message;
+            }
+            catch (error) {
+                const reason = error instanceof Error ? error.message : "Unknown error";
+                output.appendLine(`[commit-message] ${reason}`);
+                vscode.window.showErrorMessage(messages.errors.failed(reason));
+            }
+        });
+    });
+    const prSummaryDisposable = vscode.commands.registerCommand("codexgit.generatePrSummary", async (repositoryContext) => {
+        const repository = await getRepositoryFromContext(repositoryContext);
+        if (!repository) {
+            vscode.window.showErrorMessage(messages.errors.noRepository());
+            return;
+        }
+        if (activeGeneration) {
+            return;
+        }
+        const branchPurpose = await promptForBranchPurpose();
+        if (branchPurpose === undefined) {
+            return;
+        }
+        await withGenerationLock("prSummary", async () => {
+            try {
+                const summary = await generatePrSummary(repository.rootUri.fsPath, branchPurpose);
+                await openMarkdownDocument(summary);
+            }
+            catch (error) {
+                const reason = error instanceof Error ? error.message : "Unknown error";
+                output.appendLine(`[pr-summary] ${reason}`);
+                vscode.window.showErrorMessage(reason);
+            }
+        });
+    });
+    context.subscriptions.push(commitDisposable, commitProcessingDisposable, prSummaryDisposable, prProcessingDisposable);
 }
 function deactivate() { }
 //# sourceMappingURL=extension.js.map
