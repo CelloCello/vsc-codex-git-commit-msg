@@ -198,7 +198,36 @@ function normalizePrSummary(rawSummary: string): string {
     .trim();
 
   if (/^##\s+Summary\b/m.test(normalized) && /^##\s+Testing\b/m.test(normalized)) {
-    return normalized;
+    const sections = normalized.split(/^##\s+/m);
+    const parsedSections = sections
+      .map((section: string) => section.trim())
+      .filter((section: string) => section.length > 0)
+      .map((section: string) => {
+        const [headingLine, ...bodyLines] = section.split("\n");
+        return {
+          heading: `## ${headingLine.trim()}`,
+          body: bodyLines.join("\n").trim(),
+        };
+      });
+    const summarySection = parsedSections.find((section) => section.heading === "## Summary");
+    const testingSection = parsedSections.find((section) => section.heading === "## Testing");
+    const notesSection = parsedSections.find((section) => section.heading === "## Notes");
+
+    if (summarySection && testingSection) {
+      const sanitizedSections = [
+        summarySection.heading,
+        summarySection.body,
+        "",
+        testingSection.heading,
+        testingSection.body || "- Not run",
+      ];
+
+      if (notesSection?.body) {
+        sanitizedSections.push("", notesSection.heading, notesSection.body);
+      }
+
+      return sanitizedSections.join("\n");
+    }
   }
 
   const bullets = normalized
@@ -441,33 +470,53 @@ ${branchContext.diff || "No git diff available."}`,
   );
 
   return `You are an AI programming assistant helping a software developer write a pull request summary for the current branch.
-Use the committed branch diff as the source of truth. The optional purpose text is supporting context only and must not override the code changes.
+Use only the committed branch diff and the branch context below to write the summary.
+The optional purpose text is supporting context only and must not override, extend, or rationalize facts that are not present in the diff.
+If the purpose text conflicts with the diff, ignore the purpose text and follow the diff.
 
 ${branchPurposeSection}# Output format
-Return Markdown only with these sections:
+Return Markdown only.
+Use the following section headings exactly as written:
 
 ## Summary
-- concise bullets describing the most important code changes and reviewer-relevant impact
+- start with a short 1 to 2 sentence overview that explains the branch purpose in reviewer-friendly terms
+- ground that overview in the diff; use the purpose text only when it is consistent with the code changes
+- write 2 to 5 bullets describing the most important code changes
+- prioritize reviewer-relevant impact such as behavior changes, interface changes, dependencies, risks, and scope
+- avoid a file-by-file changelog unless naming a file clearly helps the reviewer
 
 ## Testing
-- list tests that were run only when the code changes support that conclusion
-- if the diff does not justify a stronger claim, output exactly "- Not run"
+- list tests only when the branch context explicitly states that they were actually run
+- do not infer test execution from changed test files, test code, or commit messages
+- if there is no explicit evidence of executed tests, output exactly "- Not run"
 
 ## Notes
-- include this section only when there are reviewer-relevant caveats, follow-ups, or migration concerns
+- include this section only when there are reviewer-relevant caveats, follow-ups, migration concerns, breaking changes, or rollout risks
+- omit this section entirely when there is nothing meaningful to note
 
 # Output rules
 - do not wrap the response in code fences
+- do not output any introduction or conclusion
+- do not output empty sections
 - do not mention files unless they add reviewer value
 - do not invent tests, behavior, or product intent not supported by the diff
 - keep the summary concise and practical for a PR description
 - prefer bullets over paragraphs inside sections
+- when information is incomplete, stay conservative instead of guessing
 
 # BRANCH CONTEXT
 ${context}
 
-Now generate the PR summary.
+  Now generate the PR summary.
 `;
+}
+
+function buildSummaryOverview(branchContext: BranchDiffContext, branchPurpose: string): string {
+  if (branchPurpose.trim()) {
+    return `This branch is intended to ${branchPurpose.trim().replace(/\.$/, "")}.`;
+  }
+
+  return `This branch updates \`${branchContext.currentBranch}\` relative to \`${branchContext.baseBranch}\`.`;
 }
 
 async function getChangedFilesFromStatus(cwd: string): Promise<string[]> {
@@ -628,13 +677,10 @@ async function resolveBranchDiffContext(cwd: string): Promise<BranchDiffContext>
 }
 
 function buildPrSummaryFallback(branchContext: BranchDiffContext, branchPurpose: string): string {
+  const summaryOverview = buildSummaryOverview(branchContext, branchPurpose);
   const summaryLines: string[] = [
     `- Summarize \`${branchContext.currentBranch}\` relative to \`${branchContext.baseBranch}\`.`,
   ];
-
-  if (branchPurpose.trim()) {
-    summaryLines.push(`- Intended branch goal: ${branchPurpose.trim()}`);
-  }
 
   if (branchContext.changedFiles.length > 0) {
     summaryLines.push(
@@ -649,6 +695,8 @@ function buildPrSummaryFallback(branchContext: BranchDiffContext, branchPurpose:
 
   return [
     "## Summary",
+    summaryOverview,
+    "",
     ...summaryLines,
     "",
     "## Testing",
@@ -660,16 +708,15 @@ function buildPrSummaryFallback(branchContext: BranchDiffContext, branchPurpose:
 }
 
 function buildNoChangesPrSummary(branchContext: BranchDiffContext, branchPurpose: string): string {
+  const summaryOverview = buildSummaryOverview(branchContext, branchPurpose);
   const summaryLines = [
     `- No committed branch changes found between \`${branchContext.currentBranch}\` and \`${branchContext.baseBranch}\`.`,
   ];
 
-  if (branchPurpose.trim()) {
-    summaryLines.push(`- Intended branch goal: ${branchPurpose.trim()}`);
-  }
-
   return [
     "## Summary",
+    summaryOverview,
+    "",
     ...summaryLines,
     "",
     "## Testing",
