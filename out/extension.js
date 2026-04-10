@@ -4,26 +4,219 @@ exports.activate = activate;
 exports.deactivate = deactivate;
 const vscode = require("vscode");
 const execFile = require("child_process").execFile;
+const spawn = require("child_process").spawn;
 const fs = require("fs");
 const path = require("path");
 const configurationSection = "codexgit";
 const defaultDiffMode = "stagedOnly";
 const defaultReasoningEffort = "medium";
+const defaultGenerationTimeoutSeconds = 120;
+const minimumGenerationTimeoutSeconds = 5;
 const maxCommitBodyLines = 7;
 const maxContextChars = 12000;
 const isGeneratingContextKey = "codexgit.isGenerating";
 const generatingCommitContextKey = "codexgit.isGeneratingCommitMessage";
 const generatingPrSummaryContextKey = "codexgit.isGeneratingPrSummary";
 const commitSubjectPattern = /^(feat|fix|refactor|perf|docs|test|build|ci|chore|style)(\([^)]+\))?:\s+\S/;
+class CommandAbortedError extends Error {
+    constructor() {
+        super("Command aborted.");
+        this.name = "CommandAbortedError";
+    }
+}
+class CommandTimeoutError extends Error {
+    constructor(timeoutMs) {
+        super(`Command timed out after ${Math.ceil(timeoutMs / 1000)} seconds.`);
+        this.name = "CommandTimeoutError";
+        this.timeoutMs = timeoutMs;
+    }
+}
+function normalizeGenerationTimeoutSeconds(value) {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+        return defaultGenerationTimeoutSeconds;
+    }
+    return Math.max(minimumGenerationTimeoutSeconds, Math.floor(value));
+}
+function isCommandNotFoundError(error) {
+    return Boolean(error) && typeof error === "object" && error.code === "ENOENT";
+}
+function isCommandAbortedError(error) {
+    return error instanceof CommandAbortedError;
+}
+function isCommandTimeoutError(error) {
+    return error instanceof CommandTimeoutError;
+}
+function getGenerationLabel(kind) {
+    return kind === "commitMessage" ? "Commit message" : "PR summary";
+}
+function getGenerationLogPrefix(kind) {
+    return kind === "commitMessage" ? "commit-message" : "pr-summary";
+}
+function getCancelCommandId(kind) {
+    return kind === "commitMessage"
+        ? "codexgit.generateCommitMessageProcessing"
+        : "codexgit.generatePrSummaryProcessing";
+}
+function describeError(error) {
+    return error instanceof Error ? error.message : "Unknown error";
+}
+function terminateProcess(child) {
+    child.kill("SIGTERM");
+    setTimeout(() => {
+        child.kill("SIGKILL");
+    }, 1000);
+}
+function appendChunk(chunk, state, onLine) {
+    const text = typeof chunk === "string" ? chunk : String(chunk);
+    if (!text) {
+        return;
+    }
+    const normalized = `${state.pending}${text.replace(/\r\n?/g, "\n")}`;
+    const lines = normalized.split("\n");
+    state.pending = lines.pop() ?? "";
+    for (const line of lines) {
+        const trimmedLine = line.trimEnd();
+        if (trimmedLine) {
+            onLine?.(trimmedLine);
+        }
+    }
+    state.tail = `${state.tail}${text}`.slice(-8000);
+}
+async function runStreamingCommand(file, args, options) {
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        let timeoutHandle;
+        const stdoutState = { pending: "", tail: "" };
+        const stderrState = { pending: "", tail: "" };
+        const child = spawn(file, args, {
+            cwd: options.cwd,
+            env: options.env,
+            stdio: ["ignore", "pipe", "pipe"],
+        });
+        const cleanup = () => {
+            if (timeoutHandle) {
+                clearTimeout(timeoutHandle);
+                timeoutHandle = undefined;
+            }
+            options.signal?.removeEventListener("abort", abortListener);
+        };
+        const abortListener = () => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            cleanup();
+            terminateProcess(child);
+            reject(new CommandAbortedError());
+        };
+        const fail = (error) => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            cleanup();
+            reject(error);
+        };
+        child.stdout?.setEncoding?.("utf8");
+        child.stderr?.setEncoding?.("utf8");
+        child.stdout?.on("data", (chunk) => appendChunk(chunk, stdoutState));
+        child.stderr?.on("data", (chunk) => appendChunk(chunk, stderrState));
+        child.on("error", (error) => {
+            fail(error);
+        });
+        child.on("close", (code, signal) => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            cleanup();
+            if (code === 0) {
+                resolve({
+                    stdout: `${stdoutState.tail}${stdoutState.pending}`.trim(),
+                    stderr: `${stderrState.tail}${stderrState.pending}`.trim(),
+                });
+                return;
+            }
+            const exitDescription = signal
+                ? `Command exited with signal ${signal}.`
+                : `Command exited with code ${code ?? "unknown"}.`;
+            const stderrOutput = `${stderrState.tail}${stderrState.pending}`.trim();
+            const stdoutOutput = `${stdoutState.tail}${stdoutState.pending}`.trim();
+            const detail = stderrOutput || stdoutOutput;
+            fail(new Error(detail ? `${exitDescription} ${detail}` : exitDescription));
+        });
+        if (options.signal?.aborted) {
+            abortListener();
+            return;
+        }
+        options.signal?.addEventListener("abort", abortListener, { once: true });
+        timeoutHandle = setTimeout(() => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            cleanup();
+            terminateProcess(child);
+            reject(new CommandTimeoutError(options.timeout));
+        }, options.timeout);
+    });
+}
 async function runCommand(file, args, options) {
     return new Promise((resolve, reject) => {
-        execFile(file, args, options, (error, stdout) => {
+        let settled = false;
+        let timeoutHandle;
+        const abortListener = () => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            cleanup();
+            terminateProcess(child);
+            reject(new CommandAbortedError());
+        };
+        const cleanup = () => {
+            if (timeoutHandle) {
+                clearTimeout(timeoutHandle);
+                timeoutHandle = undefined;
+            }
+            options.signal?.removeEventListener("abort", abortListener);
+        };
+        const child = execFile(file, args, {
+            cwd: options.cwd,
+            encoding: options.encoding,
+            timeout: 0,
+            maxBuffer: options.maxBuffer,
+            env: options.env,
+        }, (error, stdout, stderr) => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            cleanup();
             if (error) {
+                const stderrOutput = stderr.trim();
+                if (stderrOutput && !error.message.includes(stderrOutput)) {
+                    error.message = `${error.message}: ${stderrOutput}`;
+                }
                 reject(error);
                 return;
             }
             resolve(stdout.trim());
         });
+        if (options.signal?.aborted) {
+            abortListener();
+            return;
+        }
+        options.signal?.addEventListener("abort", abortListener, { once: true });
+        timeoutHandle = setTimeout(() => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            cleanup();
+            terminateProcess(child);
+            reject(new CommandTimeoutError(options.timeout));
+        }, options.timeout);
     });
 }
 function gitCommandOptions(cwd, overrides) {
@@ -83,6 +276,7 @@ function getExtensionSettings() {
     const config = vscode.workspace.getConfiguration(configurationSection);
     return {
         diffMode: normalizeDiffMode(config.get("diffMode")),
+        generationTimeoutSeconds: normalizeGenerationTimeoutSeconds(config.get("generationTimeoutSeconds")),
         commitMessage: getGenerationSettings(config, "commitMessage"),
         prSummary: getGenerationSettings(config, "prSummary"),
     };
@@ -286,30 +480,55 @@ async function getGitDir(cwd) {
         maxBuffer: 64 * 1024,
     });
 }
-async function runCodexPrompt(cwd, prompt, outputPrefix, generationSettings) {
+async function runCodexPrompt(cwd, prompt, outputPrefix, generationSettings, options) {
     const codexCandidates = await resolveCodexCandidates(cwd);
     const gitDir = await getGitDir(cwd);
     const outputFile = path.join(gitDir, `.${outputPrefix}-${Date.now()}.txt`);
     for (const codexPath of codexCandidates) {
         try {
-            const codexArgs = ["exec", "--skip-git-repo-check", "-C", cwd, "--output-last-message", outputFile];
+            const codexArgs = [
+                "-a",
+                "never",
+                "exec",
+                "--ephemeral",
+                "--disable",
+                "plugins",
+                "--disable",
+                "shell_snapshot",
+                "--skip-git-repo-check",
+                "-s",
+                "read-only",
+                "--color",
+                "never",
+                "-C",
+                cwd,
+                "--output-last-message",
+                outputFile,
+            ];
             if (generationSettings.model) {
                 codexArgs.push("--model", generationSettings.model);
             }
             codexArgs.push("-c", `model_reasoning_effort="${generationSettings.reasoningEffort}"`, prompt);
-            await runCommand(codexPath, codexArgs, {
+            options.onLogLine?.(`Running ${codexPath} ${codexArgs.slice(0, -1).join(" ")} <prompt>`);
+            await runStreamingCommand(codexPath, codexArgs, {
                 cwd,
                 encoding: "utf8",
-                timeout: 120000,
+                timeout: options.timeoutMs,
                 maxBuffer: 1024 * 1024,
+                signal: options.signal,
             });
+            options.onLogLine?.("Codex completed successfully.");
             if (!fs.existsSync(outputFile)) {
+                options.onLogLine?.("Codex finished without writing an output file.");
                 continue;
             }
             return fs.readFileSync(outputFile, "utf8");
         }
-        catch {
-            // Try the next available codex binary.
+        catch (error) {
+            if (isCommandNotFoundError(error)) {
+                continue;
+            }
+            throw error;
         }
         finally {
             if (fs.existsSync(outputFile)) {
@@ -323,6 +542,186 @@ async function runCodexPrompt(cwd, prompt, outputPrefix, generationSettings) {
         }
     }
     return "";
+}
+async function generateCommitMessage(cwd, session, generationTimeoutSeconds, onLogLine) {
+    const settings = getExtensionSettings();
+    const gitDiff = await getGitDiffContext(cwd, settings.diffMode);
+    const rawMessage = await runCodexPrompt(cwd, buildCommitPrompt(gitDiff), "aibar-commit-message", settings.commitMessage, {
+        signal: session.abortController.signal,
+        timeoutMs: generationTimeoutSeconds * 1000,
+        onLogLine,
+    });
+    const message = normalizeCommitMessage(rawMessage);
+    if (message) {
+        return message;
+    }
+    return buildCommitFallback(await getChangedFilesFromStatus(cwd));
+}
+async function resolveCurrentBranch(cwd) {
+    const branch = await runGit(cwd, ["branch", "--show-current"], {
+        timeout: 5000,
+        maxBuffer: 64 * 1024,
+    });
+    if (!branch) {
+        throw new Error("Cannot generate a PR summary from a detached HEAD.");
+    }
+    return branch;
+}
+async function resolveRemote(cwd) {
+    const upstream = await tryRunGit(cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], {
+        timeout: 5000,
+        maxBuffer: 64 * 1024,
+    });
+    if (upstream && upstream.includes("/")) {
+        return upstream.split("/")[0].trim();
+    }
+    const remotes = (await tryRunGit(cwd, ["remote"], {
+        timeout: 5000,
+        maxBuffer: 64 * 1024,
+    })) ?? "";
+    const remoteList = remotes
+        .split("\n")
+        .map((remote) => remote.trim())
+        .filter((remote) => remote.length > 0);
+    if (remoteList.includes("origin")) {
+        return "origin";
+    }
+    if (remoteList.length > 0) {
+        return remoteList[0];
+    }
+    throw new Error("Unable to detect a git remote for PR summary generation.");
+}
+async function resolveBaseBranch(cwd, remote) {
+    const remoteHead = await tryRunGit(cwd, ["symbolic-ref", "--quiet", "--short", `refs/remotes/${remote}/HEAD`], {
+        timeout: 5000,
+        maxBuffer: 64 * 1024,
+    });
+    if (remoteHead && remoteHead.startsWith(`${remote}/`)) {
+        const baseBranch = remoteHead.slice(remote.length + 1).trim();
+        if (baseBranch) {
+            return {
+                baseBranch,
+                baseRef: `refs/remotes/${remote}/${baseBranch}`,
+            };
+        }
+    }
+    const branchCandidates = ["main", "master", "develop"];
+    for (const candidate of branchCandidates) {
+        const remoteRef = `refs/remotes/${remote}/${candidate}`;
+        if (await gitRefExists(cwd, remoteRef)) {
+            return { baseBranch: candidate, baseRef: remoteRef };
+        }
+        const localRef = `refs/heads/${candidate}`;
+        if (await gitRefExists(cwd, localRef)) {
+            return { baseBranch: candidate, baseRef: localRef };
+        }
+    }
+    throw new Error(`Unable to detect a base branch for remote "${remote}".`);
+}
+async function resolveBranchDiffContext(cwd) {
+    const currentBranch = await resolveCurrentBranch(cwd);
+    const remote = await resolveRemote(cwd);
+    const { baseBranch, baseRef } = await resolveBaseBranch(cwd, remote);
+    const mergeBase = await runGit(cwd, ["merge-base", baseRef, "HEAD"], {
+        timeout: 10000,
+        maxBuffer: 64 * 1024,
+    });
+    const diff = (await tryRunGit(cwd, ["diff", "--no-color", `${mergeBase}..HEAD`])) ?? "";
+    const changedFilesOutput = (await tryRunGit(cwd, ["diff", "--name-only", `${mergeBase}..HEAD`], {
+        timeout: 10000,
+        maxBuffer: 1024 * 1024,
+    })) ?? "";
+    const commitsOutput = (await tryRunGit(cwd, ["log", "--format=%h %s", `${mergeBase}..HEAD`], {
+        timeout: 10000,
+        maxBuffer: 1024 * 1024,
+    })) ?? "";
+    return {
+        currentBranch,
+        remote,
+        baseBranch,
+        baseRef,
+        mergeBase,
+        diff,
+        changedFiles: changedFilesOutput
+            .split("\n")
+            .map((file) => file.trim())
+            .filter((file) => file.length > 0),
+        commits: commitsOutput
+            .split("\n")
+            .map((commit) => commit.trim())
+            .filter((commit) => commit.length > 0),
+    };
+}
+function buildPrSummaryFallback(branchContext, branchPurpose) {
+    const summaryOverview = buildSummaryOverview(branchContext);
+    const summaryLines = [
+        `- Summarize \`${branchContext.currentBranch}\` relative to \`${branchContext.baseBranch}\`.`,
+    ];
+    if (branchContext.changedFiles.length > 0) {
+        summaryLines.push(...branchContext.changedFiles.slice(0, 12).map((file) => `- Changed file: \`${file}\``));
+        if (branchContext.changedFiles.length > 12) {
+            summaryLines.push(`- Additional changed files: ${branchContext.changedFiles.length - 12}`);
+        }
+    }
+    else {
+        summaryLines.push("- No committed file changes detected.");
+    }
+    return [
+        "## Summary",
+        summaryOverview,
+        "",
+        ...summaryLines,
+        "",
+        "## Testing",
+        "- Not run",
+        "",
+        "## Notes",
+        `- Base ref: \`${branchContext.baseRef}\``,
+    ].join("\n");
+}
+function buildNoChangesPrSummary(branchContext, branchPurpose) {
+    const summaryOverview = buildSummaryOverview(branchContext);
+    const summaryLines = [
+        `- No committed branch changes found between \`${branchContext.currentBranch}\` and \`${branchContext.baseBranch}\`.`,
+    ];
+    return [
+        "## Summary",
+        summaryOverview,
+        "",
+        ...summaryLines,
+        "",
+        "## Testing",
+        "- Not run",
+    ].join("\n");
+}
+async function openMarkdownDocument(content) {
+    const document = await vscode.workspace.openTextDocument({
+        language: "markdown",
+        content,
+    });
+    await vscode.window.showTextDocument(document, { preview: false });
+}
+async function promptForBranchPurpose() {
+    return vscode.window.showInputBox({
+        title: "Generate PR Summary",
+        prompt: "Optionally describe the main purpose of this branch",
+        placeHolder: "Example: add PR summary generation to the VS Code extension",
+        ignoreFocusOut: true,
+    });
+}
+async function generatePrSummary(cwd, branchPurpose, session, generationTimeoutSeconds, onLogLine) {
+    const branchContext = await resolveBranchDiffContext(cwd);
+    const settings = getExtensionSettings();
+    if (!branchContext.diff.trim() && branchContext.changedFiles.length === 0) {
+        return buildNoChangesPrSummary(branchContext, branchPurpose);
+    }
+    const rawSummary = await runCodexPrompt(cwd, buildPrSummaryPrompt(branchContext, branchPurpose), "aibar-pr-summary", settings.prSummary, {
+        signal: session.abortController.signal,
+        timeoutMs: generationTimeoutSeconds * 1000,
+        onLogLine,
+    });
+    const summary = normalizePrSummary(rawSummary, branchContext, branchPurpose);
+    return summary || buildPrSummaryFallback(branchContext, branchPurpose);
 }
 function buildCommitPrompt(gitDiff) {
     const clippedDiff = clipText(gitDiff, maxContextChars);
@@ -487,186 +886,19 @@ function buildCommitFallback(changedFiles) {
     }
     return "chore: update repository";
 }
-async function generateCommitMessage(cwd) {
-    const settings = getExtensionSettings();
-    const gitDiff = await getGitDiffContext(cwd, settings.diffMode);
-    const rawMessage = await runCodexPrompt(cwd, buildCommitPrompt(gitDiff), "aibar-commit-message", settings.commitMessage);
-    const message = normalizeCommitMessage(rawMessage);
-    if (message) {
-        return message;
-    }
-    return buildCommitFallback(await getChangedFilesFromStatus(cwd));
-}
-async function resolveCurrentBranch(cwd) {
-    const branch = await runGit(cwd, ["branch", "--show-current"], {
-        timeout: 5000,
-        maxBuffer: 64 * 1024,
-    });
-    if (!branch) {
-        throw new Error("Cannot generate a PR summary from a detached HEAD.");
-    }
-    return branch;
-}
-async function resolveRemote(cwd) {
-    const upstream = await tryRunGit(cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], {
-        timeout: 5000,
-        maxBuffer: 64 * 1024,
-    });
-    if (upstream && upstream.includes("/")) {
-        return upstream.split("/")[0].trim();
-    }
-    const remotes = (await tryRunGit(cwd, ["remote"], {
-        timeout: 5000,
-        maxBuffer: 64 * 1024,
-    })) ?? "";
-    const remoteList = remotes
-        .split("\n")
-        .map((remote) => remote.trim())
-        .filter((remote) => remote.length > 0);
-    if (remoteList.includes("origin")) {
-        return "origin";
-    }
-    if (remoteList.length > 0) {
-        return remoteList[0];
-    }
-    throw new Error("Unable to detect a git remote for PR summary generation.");
-}
-async function resolveBaseBranch(cwd, remote) {
-    const remoteHead = await tryRunGit(cwd, ["symbolic-ref", "--quiet", "--short", `refs/remotes/${remote}/HEAD`], {
-        timeout: 5000,
-        maxBuffer: 64 * 1024,
-    });
-    if (remoteHead && remoteHead.startsWith(`${remote}/`)) {
-        const baseBranch = remoteHead.slice(remote.length + 1).trim();
-        if (baseBranch) {
-            return {
-                baseBranch,
-                baseRef: `refs/remotes/${remote}/${baseBranch}`,
-            };
-        }
-    }
-    const branchCandidates = ["main", "master", "develop"];
-    for (const candidate of branchCandidates) {
-        const remoteRef = `refs/remotes/${remote}/${candidate}`;
-        if (await gitRefExists(cwd, remoteRef)) {
-            return { baseBranch: candidate, baseRef: remoteRef };
-        }
-        const localRef = `refs/heads/${candidate}`;
-        if (await gitRefExists(cwd, localRef)) {
-            return { baseBranch: candidate, baseRef: localRef };
-        }
-    }
-    throw new Error(`Unable to detect a base branch for remote "${remote}".`);
-}
-async function resolveBranchDiffContext(cwd) {
-    const currentBranch = await resolveCurrentBranch(cwd);
-    const remote = await resolveRemote(cwd);
-    const { baseBranch, baseRef } = await resolveBaseBranch(cwd, remote);
-    const mergeBase = await runGit(cwd, ["merge-base", baseRef, "HEAD"], {
-        timeout: 10000,
-        maxBuffer: 64 * 1024,
-    });
-    const diff = (await tryRunGit(cwd, ["diff", "--no-color", `${mergeBase}..HEAD`])) ?? "";
-    const changedFilesOutput = (await tryRunGit(cwd, ["diff", "--name-only", `${mergeBase}..HEAD`], {
-        timeout: 10000,
-        maxBuffer: 1024 * 1024,
-    })) ?? "";
-    const commitsOutput = (await tryRunGit(cwd, ["log", "--format=%h %s", `${mergeBase}..HEAD`], {
-        timeout: 10000,
-        maxBuffer: 1024 * 1024,
-    })) ?? "";
-    return {
-        currentBranch,
-        remote,
-        baseBranch,
-        baseRef,
-        mergeBase,
-        diff,
-        changedFiles: changedFilesOutput
-            .split("\n")
-            .map((file) => file.trim())
-            .filter((file) => file.length > 0),
-        commits: commitsOutput
-            .split("\n")
-            .map((commit) => commit.trim())
-            .filter((commit) => commit.length > 0),
-    };
-}
-function buildPrSummaryFallback(branchContext, branchPurpose) {
-    const summaryOverview = buildSummaryOverview(branchContext);
-    const summaryLines = [
-        `- Summarize \`${branchContext.currentBranch}\` relative to \`${branchContext.baseBranch}\`.`,
-    ];
-    if (branchContext.changedFiles.length > 0) {
-        summaryLines.push(...branchContext.changedFiles.slice(0, 12).map((file) => `- Changed file: \`${file}\``));
-        if (branchContext.changedFiles.length > 12) {
-            summaryLines.push(`- Additional changed files: ${branchContext.changedFiles.length - 12}`);
-        }
-    }
-    else {
-        summaryLines.push("- No committed file changes detected.");
-    }
-    return [
-        "## Summary",
-        summaryOverview,
-        "",
-        ...summaryLines,
-        "",
-        "## Testing",
-        "- Not run",
-        "",
-        "## Notes",
-        `- Base ref: \`${branchContext.baseRef}\``,
-    ].join("\n");
-}
-function buildNoChangesPrSummary(branchContext, branchPurpose) {
-    const summaryOverview = buildSummaryOverview(branchContext);
-    const summaryLines = [
-        `- No committed branch changes found between \`${branchContext.currentBranch}\` and \`${branchContext.baseBranch}\`.`,
-    ];
-    return [
-        "## Summary",
-        summaryOverview,
-        "",
-        ...summaryLines,
-        "",
-        "## Testing",
-        "- Not run",
-    ].join("\n");
-}
-async function openMarkdownDocument(content) {
-    const document = await vscode.workspace.openTextDocument({
-        language: "markdown",
-        content,
-    });
-    await vscode.window.showTextDocument(document, { preview: false });
-}
-async function promptForBranchPurpose() {
-    return vscode.window.showInputBox({
-        title: "Generate PR Summary",
-        prompt: "Optionally describe the main purpose of this branch",
-        placeHolder: "Example: add PR summary generation to the VS Code extension",
-        ignoreFocusOut: true,
-    });
-}
-async function generatePrSummary(cwd, branchPurpose) {
-    const branchContext = await resolveBranchDiffContext(cwd);
-    const settings = getExtensionSettings();
-    if (!branchContext.diff.trim() && branchContext.changedFiles.length === 0) {
-        return buildNoChangesPrSummary(branchContext, branchPurpose);
-    }
-    const rawSummary = await runCodexPrompt(cwd, buildPrSummaryPrompt(branchContext, branchPurpose), "aibar-pr-summary", settings.prSummary);
-    const summary = normalizePrSummary(rawSummary, branchContext, branchPurpose);
-    return summary || buildPrSummaryFallback(branchContext, branchPurpose);
-}
 const messages = {
     status: {
         processingCommitMessage: () => "$(sync~spin) Codex: Generating commit message...",
         processingPrSummary: () => "$(sync~spin) Codex: Generating PR summary...",
+        cancelTooltip: (kind) => `Click to cancel ${getGenerationLabel(kind).toLowerCase()} generation`,
+    },
+    info: {
+        cancelled: (kind) => `${getGenerationLabel(kind)} generation canceled.`,
     },
     errors: {
         noResult: () => "No valid commit message was received from Codex.",
-        failed: (e) => `Failed to run Codex: ${e}`,
+        failed: (kind, reason) => `${getGenerationLabel(kind)} generation failed: ${reason}`,
+        timeout: (kind, timeoutSeconds) => `${getGenerationLabel(kind)} generation timed out after ${timeoutSeconds} seconds.`,
         noRepository: () => "No git repository is available.",
     },
 };
@@ -674,30 +906,67 @@ function activate(context) {
     const output = vscode.window.createOutputChannel("codex git gen");
     const statusSpinner = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 1000);
     let activeGeneration;
-    const setGeneratingState = async (kind) => {
-        activeGeneration = kind;
-        await vscode.commands.executeCommand("setContext", isGeneratingContextKey, Boolean(kind));
-        await vscode.commands.executeCommand("setContext", generatingCommitContextKey, kind === "commitMessage");
-        await vscode.commands.executeCommand("setContext", generatingPrSummaryContextKey, kind === "prSummary");
+    const appendGenerationLogLine = (kind, line) => {
+        const prefix = getGenerationLogPrefix(kind);
+        output.appendLine(`[${prefix}] ${line}`);
     };
-    const showGenerationState = (kind) => {
-        statusSpinner.text = kind === "commitMessage"
+    const setGeneratingState = async (session) => {
+        activeGeneration = session;
+        await vscode.commands.executeCommand("setContext", isGeneratingContextKey, Boolean(session));
+        await vscode.commands.executeCommand("setContext", generatingCommitContextKey, session?.kind === "commitMessage");
+        await vscode.commands.executeCommand("setContext", generatingPrSummaryContextKey, session?.kind === "prSummary");
+    };
+    const showGenerationState = (session) => {
+        statusSpinner.text = session.kind === "commitMessage"
             ? messages.status.processingCommitMessage()
             : messages.status.processingPrSummary();
+        statusSpinner.tooltip = messages.status.cancelTooltip(session.kind);
+        statusSpinner.command = session.cancelCommandId;
         statusSpinner.show();
     };
     const clearGenerationState = () => {
         statusSpinner.hide();
         statusSpinner.text = "";
+        statusSpinner.tooltip = undefined;
+        statusSpinner.command = undefined;
+    };
+    const handleGenerationFailure = (kind, generationTimeoutSeconds, error) => {
+        const prefix = getGenerationLogPrefix(kind);
+        if (isCommandAbortedError(error)) {
+            output.appendLine(`[${prefix}] canceled by user`);
+            void vscode.window.showInformationMessage(messages.info.cancelled(kind));
+            return;
+        }
+        if (isCommandTimeoutError(error)) {
+            output.appendLine(`[${prefix}] timed out after ${generationTimeoutSeconds} seconds`);
+            void vscode.window.showErrorMessage(messages.errors.timeout(kind, generationTimeoutSeconds));
+            return;
+        }
+        const reason = describeError(error);
+        output.appendLine(`[${prefix}] ${reason}`);
+        void vscode.window.showErrorMessage(messages.errors.failed(kind, reason));
+    };
+    const cancelGeneration = (kind) => {
+        if (!activeGeneration || activeGeneration.kind !== kind) {
+            return;
+        }
+        activeGeneration.abortController.abort();
     };
     const withGenerationLock = async (kind, task) => {
         if (activeGeneration) {
             return;
         }
-        await setGeneratingState(kind);
-        showGenerationState(kind);
+        const generationTimeoutSeconds = getExtensionSettings().generationTimeoutSeconds;
+        const session = {
+            kind,
+            abortController: new AbortController(),
+            startedAt: Date.now(),
+            cancelCommandId: getCancelCommandId(kind),
+        };
+        await setGeneratingState(session);
+        showGenerationState(session);
         try {
-            await task();
+            await task(session, generationTimeoutSeconds);
         }
         finally {
             await setGeneratingState(undefined);
@@ -707,10 +976,10 @@ function activate(context) {
     context.subscriptions.push(output, statusSpinner);
     void setGeneratingState(undefined);
     const commitProcessingDisposable = vscode.commands.registerCommand("codexgit.generateCommitMessageProcessing", async () => {
-        return;
+        cancelGeneration("commitMessage");
     });
     const prProcessingDisposable = vscode.commands.registerCommand("codexgit.generatePrSummaryProcessing", async () => {
-        return;
+        cancelGeneration("prSummary");
     });
     const commitDisposable = vscode.commands.registerCommand("codexgit.generateCommitMessage", async (repositoryContext) => {
         const repository = await getRepositoryFromContext(repositoryContext);
@@ -718,19 +987,19 @@ function activate(context) {
             vscode.window.showErrorMessage(messages.errors.noRepository());
             return;
         }
-        await withGenerationLock("commitMessage", async () => {
+        await withGenerationLock("commitMessage", async (session, generationTimeoutSeconds) => {
             try {
-                const message = await generateCommitMessage(repository.rootUri.fsPath);
+                appendGenerationLogLine("commitMessage", `Starting generation with timeout ${generationTimeoutSeconds}s.`);
+                const message = await generateCommitMessage(repository.rootUri.fsPath, session, generationTimeoutSeconds, (line) => appendGenerationLogLine("commitMessage", line));
                 if (!message) {
                     vscode.window.showErrorMessage(messages.errors.noResult());
                     return;
                 }
                 repository.inputBox.value = message;
+                appendGenerationLogLine("commitMessage", "Commit message written to SCM input.");
             }
             catch (error) {
-                const reason = error instanceof Error ? error.message : "Unknown error";
-                output.appendLine(`[commit-message] ${reason}`);
-                vscode.window.showErrorMessage(messages.errors.failed(reason));
+                handleGenerationFailure("commitMessage", generationTimeoutSeconds, error);
             }
         });
     });
@@ -747,15 +1016,15 @@ function activate(context) {
         if (branchPurpose === undefined) {
             return;
         }
-        await withGenerationLock("prSummary", async () => {
+        await withGenerationLock("prSummary", async (session, generationTimeoutSeconds) => {
             try {
-                const summary = await generatePrSummary(repository.rootUri.fsPath, branchPurpose);
+                appendGenerationLogLine("prSummary", `Starting generation with timeout ${generationTimeoutSeconds}s.`);
+                const summary = await generatePrSummary(repository.rootUri.fsPath, branchPurpose, session, generationTimeoutSeconds, (line) => appendGenerationLogLine("prSummary", line));
                 await openMarkdownDocument(summary);
+                appendGenerationLogLine("prSummary", "PR summary document opened.");
             }
             catch (error) {
-                const reason = error instanceof Error ? error.message : "Unknown error";
-                output.appendLine(`[pr-summary] ${reason}`);
-                vscode.window.showErrorMessage(reason);
+                handleGenerationFailure("prSummary", generationTimeoutSeconds, error);
             }
         });
     });

@@ -39,9 +39,8 @@
       },
       {
         "command": "codexgit.generateCommitMessageProcessing",
-        "title": "Codex: Generating Commit Message",
-        "icon": "$(sync~spin)",
-        "enablement": "false"
+        "title": "Codex: Cancel Commit Message Generation",
+        "icon": "$(sync~spin)"
       },
       {
         "command": "codexgit.generatePrSummary",
@@ -50,9 +49,8 @@
       },
       {
         "command": "codexgit.generatePrSummaryProcessing",
-        "title": "Codex: Generating PR Summary",
-        "icon": "$(sync~spin)",
-        "enablement": "false"
+        "title": "Codex: Cancel PR Summary Generation",
+        "icon": "$(sync~spin)"
       }
     ],
     "menus": {
@@ -105,6 +103,13 @@
             "Only include staged changes.",
             "Include both staged and unstaged changes."
           ]
+        },
+        "codexgit.generationTimeoutSeconds": {
+          "type": "integer",
+          "default": 120,
+          "minimum": 5,
+          "scope": "resource",
+          "markdownDescription": "Shared timeout in seconds for Codex generation. Applies to commit message and PR summary generation after the Codex CLI process starts."
         },
         "codexgit.commitMessage.model": {
           "type": "string",

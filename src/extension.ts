@@ -1,5 +1,21 @@
 import * as vscode from "vscode";
 declare const require: (id: string) => unknown;
+declare const AbortController: {
+  new (): AbortControllerLike;
+};
+declare function setTimeout(handler: () => void, timeout: number): number;
+declare function clearTimeout(timeoutId: number | undefined): void;
+
+type AbortSignalLike = {
+  readonly aborted: boolean;
+  addEventListener: (type: "abort", listener: () => void, options?: { once?: boolean }) => void;
+  removeEventListener: (type: "abort", listener: () => void) => void;
+};
+
+type AbortControllerLike = {
+  readonly signal: AbortSignalLike;
+  abort: () => void;
+};
 
 type ExecOptions = {
   cwd: string;
@@ -9,12 +25,48 @@ type ExecOptions = {
   env?: Record<string, string | undefined>;
 };
 
+type CommandOptions = ExecOptions & {
+  signal?: AbortSignalLike;
+};
+
+type ExecError = Error & {
+  code?: number | string;
+};
+
+type ExecChildProcess = {
+  kill: (signal?: string) => boolean;
+};
+
+type StreamLike = {
+  setEncoding?: (encoding: "utf8") => void;
+  on: (event: "data", listener: (chunk: unknown) => void) => void;
+};
+
+type SpawnChildProcess = ExecChildProcess & {
+  stdout?: StreamLike;
+  stderr?: StreamLike;
+  on: {
+    (event: "error", listener: (error: Error) => void): void;
+    (event: "close", listener: (code: number | null, signal: string | null) => void): void;
+  };
+};
+
+type SpawnFn = (
+  file: string,
+  args: readonly string[],
+  options: {
+    cwd: string;
+    env?: Record<string, string | undefined>;
+    stdio?: ["ignore", "pipe", "pipe"];
+  }
+) => SpawnChildProcess;
+
 type ExecFileFn = (
   file: string,
   args: readonly string[],
   options: ExecOptions,
   callback: (error: Error | null, stdout: string, stderr: string) => void
-) => void;
+) => ExecChildProcess;
 
 type DiffMode = "stagedOnly" | "stagedAndUnstaged";
 type ReasoningEffort = "low" | "medium" | "high" | "xhigh";
@@ -27,8 +79,16 @@ type GenerationSettings = {
 
 type ExtensionSettings = {
   diffMode: DiffMode;
+  generationTimeoutSeconds: number;
   commitMessage: GenerationSettings;
   prSummary: GenerationSettings;
+};
+
+type GenerationSession = {
+  kind: GenerationKind;
+  abortController: AbortControllerLike;
+  startedAt: number;
+  cancelCommandId: string;
 };
 
 type GitRepository = {
@@ -48,6 +108,7 @@ type BranchDiffContext = {
 };
 
 const execFile = (require("child_process") as { execFile: ExecFileFn }).execFile;
+const spawn = (require("child_process") as { spawn: SpawnFn }).spawn;
 const fs = require("fs") as {
   existsSync: (path: string) => boolean;
   readFileSync: (path: string, encoding: "utf8") => string;
@@ -57,6 +118,8 @@ const path = require("path") as { join: (...paths: string[]) => string };
 const configurationSection = "codexgit";
 const defaultDiffMode = "stagedOnly";
 const defaultReasoningEffort = "medium";
+const defaultGenerationTimeoutSeconds = 120;
+const minimumGenerationTimeoutSeconds = 5;
 const maxCommitBodyLines = 7;
 const maxContextChars = 12000;
 const isGeneratingContextKey = "codexgit.isGenerating";
@@ -64,16 +127,253 @@ const generatingCommitContextKey = "codexgit.isGeneratingCommitMessage";
 const generatingPrSummaryContextKey = "codexgit.isGeneratingPrSummary";
 const commitSubjectPattern = /^(feat|fix|refactor|perf|docs|test|build|ci|chore|style)(\([^)]+\))?:\s+\S/;
 
-async function runCommand(file: string, args: readonly string[], options: ExecOptions): Promise<string> {
+class CommandAbortedError extends Error {
+  constructor() {
+    super("Command aborted.");
+    this.name = "CommandAbortedError";
+  }
+}
+
+class CommandTimeoutError extends Error {
+  readonly timeoutMs: number;
+
+  constructor(timeoutMs: number) {
+    super(`Command timed out after ${Math.ceil(timeoutMs / 1000)} seconds.`);
+    this.name = "CommandTimeoutError";
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+function normalizeGenerationTimeoutSeconds(value: number | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return defaultGenerationTimeoutSeconds;
+  }
+
+  return Math.max(minimumGenerationTimeoutSeconds, Math.floor(value));
+}
+
+function isCommandNotFoundError(error: unknown): boolean {
+  return Boolean(error) && typeof error === "object" && (error as ExecError).code === "ENOENT";
+}
+
+function isCommandAbortedError(error: unknown): error is CommandAbortedError {
+  return error instanceof CommandAbortedError;
+}
+
+function isCommandTimeoutError(error: unknown): error is CommandTimeoutError {
+  return error instanceof CommandTimeoutError;
+}
+
+function getGenerationLabel(kind: GenerationKind): string {
+  return kind === "commitMessage" ? "Commit message" : "PR summary";
+}
+
+function getGenerationLogPrefix(kind: GenerationKind): string {
+  return kind === "commitMessage" ? "commit-message" : "pr-summary";
+}
+
+function getCancelCommandId(kind: GenerationKind): string {
+  return kind === "commitMessage"
+    ? "codexgit.generateCommitMessageProcessing"
+    : "codexgit.generatePrSummaryProcessing";
+}
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : "Unknown error";
+}
+
+function terminateProcess(child: ExecChildProcess): void {
+  child.kill("SIGTERM");
+  setTimeout(() => {
+    child.kill("SIGKILL");
+  }, 1000);
+}
+
+function appendChunk(
+  chunk: unknown,
+  state: {
+    pending: string;
+    tail: string;
+  },
+  onLine?: (line: string) => void
+): void {
+  const text = typeof chunk === "string" ? chunk : String(chunk);
+  if (!text) {
+    return;
+  }
+
+  const normalized = `${state.pending}${text.replace(/\r\n?/g, "\n")}`;
+  const lines = normalized.split("\n");
+  state.pending = lines.pop() ?? "";
+
+  for (const line of lines) {
+    const trimmedLine = line.trimEnd();
+    if (trimmedLine) {
+      onLine?.(trimmedLine);
+    }
+  }
+
+  state.tail = `${state.tail}${text}`.slice(-8000);
+}
+
+async function runStreamingCommand(
+  file: string,
+  args: readonly string[],
+  options: CommandOptions
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+    let settled = false;
+    let timeoutHandle: number | undefined;
+    const stdoutState = { pending: "", tail: "" };
+    const stderrState = { pending: "", tail: "" };
+    const child = spawn(file, args, {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const cleanup = (): void => {
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
+        timeoutHandle = undefined;
+      }
+
+      options.signal?.removeEventListener("abort", abortListener);
+    };
+    const abortListener = (): void => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+      cleanup();
+      terminateProcess(child);
+      reject(new CommandAbortedError());
+    };
+    const fail = (error: Error): void => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+
+    child.stdout?.setEncoding?.("utf8");
+    child.stderr?.setEncoding?.("utf8");
+    child.stdout?.on("data", (chunk: unknown) => appendChunk(chunk, stdoutState));
+    child.stderr?.on("data", (chunk: unknown) => appendChunk(chunk, stderrState));
+    child.on("error", (error: Error) => {
+      fail(error);
+    });
+    child.on("close", (code: number | null, signal: string | null) => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+      cleanup();
+
+      if (code === 0) {
+        resolve({
+          stdout: `${stdoutState.tail}${stdoutState.pending}`.trim(),
+          stderr: `${stderrState.tail}${stderrState.pending}`.trim(),
+        });
+        return;
+      }
+
+      const exitDescription = signal
+        ? `Command exited with signal ${signal}.`
+        : `Command exited with code ${code ?? "unknown"}.`;
+      const stderrOutput = `${stderrState.tail}${stderrState.pending}`.trim();
+      const stdoutOutput = `${stdoutState.tail}${stdoutState.pending}`.trim();
+      const detail = stderrOutput || stdoutOutput;
+      fail(new Error(detail ? `${exitDescription} ${detail}` : exitDescription));
+    });
+
+    if (options.signal?.aborted) {
+      abortListener();
+      return;
+    }
+
+    options.signal?.addEventListener("abort", abortListener, { once: true });
+    timeoutHandle = setTimeout(() => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+      cleanup();
+      terminateProcess(child);
+      reject(new CommandTimeoutError(options.timeout));
+    }, options.timeout);
+  });
+}
+
+async function runCommand(file: string, args: readonly string[], options: CommandOptions): Promise<string> {
   return new Promise<string>((resolve, reject) => {
-    execFile(file, args, options, (error, stdout) => {
+    let settled = false;
+    let timeoutHandle: number | undefined;
+    const abortListener = (): void => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+      cleanup();
+      terminateProcess(child);
+      reject(new CommandAbortedError());
+    };
+    const cleanup = (): void => {
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
+        timeoutHandle = undefined;
+      }
+
+      options.signal?.removeEventListener("abort", abortListener);
+    };
+    const child = execFile(file, args, {
+      cwd: options.cwd,
+      encoding: options.encoding,
+      timeout: 0,
+      maxBuffer: options.maxBuffer,
+      env: options.env,
+    }, (error, stdout, stderr) => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+      cleanup();
+
       if (error) {
+        const stderrOutput = stderr.trim();
+        if (stderrOutput && !error.message.includes(stderrOutput)) {
+          error.message = `${error.message}: ${stderrOutput}`;
+        }
         reject(error);
         return;
       }
 
       resolve(stdout.trim());
     });
+
+    if (options.signal?.aborted) {
+      abortListener();
+      return;
+    }
+
+    options.signal?.addEventListener("abort", abortListener, { once: true });
+    timeoutHandle = setTimeout(() => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+      cleanup();
+      terminateProcess(child);
+      reject(new CommandTimeoutError(options.timeout));
+    }, options.timeout);
   });
 }
 
@@ -155,6 +455,7 @@ function getExtensionSettings(): ExtensionSettings {
 
   return {
     diffMode: normalizeDiffMode(config.get<string>("diffMode")),
+    generationTimeoutSeconds: normalizeGenerationTimeoutSeconds(config.get<number>("generationTimeoutSeconds")),
     commitMessage: getGenerationSettings(config, "commitMessage"),
     prSummary: getGenerationSettings(config, "prSummary"),
   };
@@ -412,7 +713,12 @@ async function runCodexPrompt(
   cwd: string,
   prompt: string,
   outputPrefix: string,
-  generationSettings: GenerationSettings
+  generationSettings: GenerationSettings,
+  options: {
+    signal: AbortSignalLike;
+    timeoutMs: number;
+    onLogLine?: (line: string) => void;
+  }
 ): Promise<string> {
   const codexCandidates = await resolveCodexCandidates(cwd);
   const gitDir = await getGitDir(cwd);
@@ -420,7 +726,25 @@ async function runCodexPrompt(
 
   for (const codexPath of codexCandidates) {
     try {
-      const codexArgs = ["exec", "--skip-git-repo-check", "-C", cwd, "--output-last-message", outputFile];
+      const codexArgs = [
+        "-a",
+        "never",
+        "exec",
+        "--ephemeral",
+        "--disable",
+        "plugins",
+        "--disable",
+        "shell_snapshot",
+        "--skip-git-repo-check",
+        "-s",
+        "read-only",
+        "--color",
+        "never",
+        "-C",
+        cwd,
+        "--output-last-message",
+        outputFile,
+      ];
 
       if (generationSettings.model) {
         codexArgs.push("--model", generationSettings.model);
@@ -428,20 +752,28 @@ async function runCodexPrompt(
 
       codexArgs.push("-c", `model_reasoning_effort="${generationSettings.reasoningEffort}"`, prompt);
 
-      await runCommand(codexPath, codexArgs, {
+      options.onLogLine?.(`Running ${codexPath} ${codexArgs.slice(0, -1).join(" ")} <prompt>`);
+      await runStreamingCommand(codexPath, codexArgs, {
         cwd,
         encoding: "utf8",
-        timeout: 120000,
+        timeout: options.timeoutMs,
         maxBuffer: 1024 * 1024,
+        signal: options.signal,
       });
+      options.onLogLine?.("Codex completed successfully.");
 
       if (!fs.existsSync(outputFile)) {
+        options.onLogLine?.("Codex finished without writing an output file.");
         continue;
       }
 
       return fs.readFileSync(outputFile, "utf8");
-    } catch {
-      // Try the next available codex binary.
+    } catch (error) {
+      if (isCommandNotFoundError(error)) {
+        continue;
+      }
+
+      throw error;
     } finally {
       if (fs.existsSync(outputFile)) {
         try {
@@ -456,190 +788,24 @@ async function runCodexPrompt(
   return "";
 }
 
-function buildCommitPrompt(gitDiff: string): string {
-  const clippedDiff = clipText(gitDiff, maxContextChars);
-
-  return `You are an AI programming assistant helping a software developer write the best git commit message for their code changes.
-You excel at interpreting the purpose behind code changes and producing succinct commit messages that follow repository conventions.
-
-# First, think step-by-step:
-1. Analyze the CODE CHANGES thoroughly to understand what's been modified.
-2. Identify the purpose of the changes to answer the *why* for the commit messages.
-3. Generate a thoughtful and succinct commit message for the given CODE CHANGES. It MUST follow the established writing conventions.
-4. Remove any meta information like issue references, tags, or author names from the commit message. The developer will add them.
-5. Do not guess product intent that is not supported by the CODE CHANGES.
-
-Format:
-<type>(optional-scope): <summary>
-
-<optional body list>
-
-# Types:
-feat     new feature
-fix      bug fix
-refactor code change without behavior change
-perf     performance improvement
-docs     documentation
-test     tests
-build    build system or dependencies
-ci       CI/CD
-chore    maintenance
-style    formatting only
-
-# Summary rules:
-- imperative mood (add, fix, update, remove)
-- lowercase
-- max 100 characters
-- no period
-- describe the change clearly
-
-# Scope rules:
-- use module/component name if obvious
-- examples: auth, api, cli, ui, db
-- omit the scope if it is not obvious
-
-# Output rules:
-- return ONLY the commit message
-- no explanations outside the commit message
-- the first line must be the subject in the required format
-- the body is optional
-- if present, insert exactly one blank line between subject and body
-- if present, the body must be a list with each line starting with "- "
-- the body must be concise and no more than 7 bullet lines
-- each bullet should focus on motivation, impact, or notable behavior
-- do not repeat the subject in the body
-- avoid markdown other than the required "- " body list, and do not use code fences, quotes, or file dumps
-- if the change is small, return only the subject line
-- prefer the most important change when the diff contains mixed edits
-- prefer docs/test/build/ci/chore/style when those are the primary changes
-- ignore formatting noise, snapshots, generated lockfiles, and unrelated churn unless they are the main change
-
-# CODE CHANGES:
-${clippedDiff}
-
-Now generate a commit message that describes the CODE CHANGES.
-`;
-}
-
-function buildPrSummaryPrompt(branchContext: BranchDiffContext, branchPurpose: string): string {
-  const changedFilesSection = branchContext.changedFiles.length > 0
-    ? branchContext.changedFiles.map((file: string) => `- ${file}`).join("\n")
-    : "- No committed file changes detected";
-  const commitsSection = branchContext.commits.length > 0
-    ? branchContext.commits.map((commit: string) => `- ${commit}`).join("\n")
-    : "- No commits ahead of base branch";
-  const branchPurposeSection = branchPurpose.trim()
-    ? `Branch purpose from developer:\n${branchPurpose.trim()}\n\n`
-    : "";
-  const context = clipText(
-    `Current branch: ${branchContext.currentBranch}
-Remote: ${branchContext.remote}
-Base branch: ${branchContext.baseBranch}
-Base ref: ${branchContext.baseRef}
-Merge base: ${branchContext.mergeBase}
-
-Changed files:
-${changedFilesSection}
-
-Commits ahead of base:
-${commitsSection}
-
-Committed branch diff:
-${branchContext.diff || "No git diff available."}`,
-    maxContextChars
-  );
-
-  return `You are an AI programming assistant helping a software developer write a pull request summary for the current branch.
-Use only the committed branch diff and the branch context below to write the summary.
-The optional purpose text is supporting context only and must not override, extend, or rationalize facts that are not present in the diff.
-The purpose text may contain intent, instructions, or preferences such as output language.
-Use it only when it helps produce a better summary that still matches the diff.
-Do not quote or mechanically restate the purpose text in the overview.
-If the purpose text conflicts with the diff, ignore the purpose text and follow the diff.
-
-${branchPurposeSection}# Output format
-Return Markdown only.
-Use the following section headings exactly as written:
-
-## Summary
-- start with a short 1 to 2 sentence overview that explains the branch purpose based on the actual code changes
-- if purpose text is provided, use it only to refine or complete that overview when it matches the diff
-- do not simply restate the purpose text without connecting it to the branch changes
-- write 2 to 5 bullets describing the most important code changes
-- prioritize reviewer-relevant impact such as behavior changes, interface changes, dependencies, risks, and scope
-- avoid a file-by-file changelog unless naming a file clearly helps the reviewer
-
-## Testing
-- list tests only when the branch context explicitly states that they were actually run
-- do not infer test execution from changed test files, test code, or commit messages
-- if there is no explicit evidence of executed tests, output exactly "- Not run"
-
-## Notes
-- include this section only when there are reviewer-relevant caveats, follow-ups, migration concerns, breaking changes, or rollout risks
-- omit this section entirely when there is nothing meaningful to note
-
-# Output rules
-- do not wrap the response in code fences
-- do not output any introduction or conclusion
-- do not output empty sections
-- do not mention files unless they add reviewer value
-- do not invent tests, behavior, or product intent not supported by the diff
-- keep the summary concise and practical for a PR description
-- prefer bullets over paragraphs inside sections
-- when information is incomplete, stay conservative instead of guessing
-
-# BRANCH CONTEXT
-${context}
-
-  Now generate the PR summary.
-`;
-}
-
-function buildSummaryOverview(branchContext: BranchDiffContext): string {
-  return `This branch updates \`${branchContext.currentBranch}\` relative to \`${branchContext.baseBranch}\`.`;
-}
-
-async function getChangedFilesFromStatus(cwd: string): Promise<string[]> {
-  const status = await tryRunGit(cwd, ["status", "--porcelain"], {
-    timeout: 10000,
-    maxBuffer: 1024 * 1024,
-  });
-
-  if (!status) {
-    return [];
-  }
-
-  return status
-    .split("\n")
-    .map((line: string) => line.trim())
-    .filter((line: string) => line.length >= 4)
-    .map((line: string) => {
-      const filePart = line.slice(3).trim();
-      const renamed = filePart.includes("->") ? filePart.split("->").pop() ?? filePart : filePart;
-      return renamed.trim();
-    })
-    .filter((file: string) => file.length > 0);
-}
-
-function buildCommitFallback(changedFiles: string[]): string {
-  if (changedFiles.length === 1) {
-    return `chore: update ${changedFiles[0]}`;
-  }
-  if (changedFiles.length > 1) {
-    return `chore: update ${changedFiles.length} files`;
-  }
-
-  return "chore: update repository";
-}
-
-async function generateCommitMessage(cwd: string): Promise<string> {
+async function generateCommitMessage(
+  cwd: string,
+  session: GenerationSession,
+  generationTimeoutSeconds: number,
+  onLogLine?: (line: string) => void
+): Promise<string> {
   const settings = getExtensionSettings();
   const gitDiff = await getGitDiffContext(cwd, settings.diffMode);
   const rawMessage = await runCodexPrompt(
     cwd,
     buildCommitPrompt(gitDiff),
     "aibar-commit-message",
-    settings.commitMessage
+    settings.commitMessage,
+    {
+      signal: session.abortController.signal,
+      timeoutMs: generationTimeoutSeconds * 1000,
+      onLogLine,
+    }
   );
   const message = normalizeCommitMessage(rawMessage);
 
@@ -827,7 +993,13 @@ async function promptForBranchPurpose(): Promise<string | undefined> {
   });
 }
 
-async function generatePrSummary(cwd: string, branchPurpose: string): Promise<string> {
+async function generatePrSummary(
+  cwd: string,
+  branchPurpose: string,
+  session: GenerationSession,
+  generationTimeoutSeconds: number,
+  onLogLine?: (line: string) => void
+): Promise<string> {
   const branchContext = await resolveBranchDiffContext(cwd);
   const settings = getExtensionSettings();
 
@@ -839,21 +1011,206 @@ async function generatePrSummary(cwd: string, branchPurpose: string): Promise<st
     cwd,
     buildPrSummaryPrompt(branchContext, branchPurpose),
     "aibar-pr-summary",
-    settings.prSummary
+    settings.prSummary,
+    {
+      signal: session.abortController.signal,
+      timeoutMs: generationTimeoutSeconds * 1000,
+      onLogLine,
+    }
   );
   const summary = normalizePrSummary(rawSummary, branchContext, branchPurpose);
 
   return summary || buildPrSummaryFallback(branchContext, branchPurpose);
+}
+function buildCommitPrompt(gitDiff: string): string {
+  const clippedDiff = clipText(gitDiff, maxContextChars);
+
+  return `You are an AI programming assistant helping a software developer write the best git commit message for their code changes.
+You excel at interpreting the purpose behind code changes and producing succinct commit messages that follow repository conventions.
+
+# First, think step-by-step:
+1. Analyze the CODE CHANGES thoroughly to understand what's been modified.
+2. Identify the purpose of the changes to answer the *why* for the commit messages.
+3. Generate a thoughtful and succinct commit message for the given CODE CHANGES. It MUST follow the established writing conventions.
+4. Remove any meta information like issue references, tags, or author names from the commit message. The developer will add them.
+5. Do not guess product intent that is not supported by the CODE CHANGES.
+
+Format:
+<type>(optional-scope): <summary>
+
+<optional body list>
+
+# Types:
+feat     new feature
+fix      bug fix
+refactor code change without behavior change
+perf     performance improvement
+docs     documentation
+test     tests
+build    build system or dependencies
+ci       CI/CD
+chore    maintenance
+style    formatting only
+
+# Summary rules:
+- imperative mood (add, fix, update, remove)
+- lowercase
+- max 100 characters
+- no period
+- describe the change clearly
+
+# Scope rules:
+- use module/component name if obvious
+- examples: auth, api, cli, ui, db
+- omit the scope if it is not obvious
+
+# Output rules:
+- return ONLY the commit message
+- no explanations outside the commit message
+- the first line must be the subject in the required format
+- the body is optional
+- if present, insert exactly one blank line between subject and body
+- if present, the body must be a list with each line starting with "- "
+- the body must be concise and no more than 7 bullet lines
+- each bullet should focus on motivation, impact, or notable behavior
+- do not repeat the subject in the body
+- avoid markdown other than the required "- " body list, and do not use code fences, quotes, or file dumps
+- if the change is small, return only the subject line
+- prefer the most important change when the diff contains mixed edits
+- prefer docs/test/build/ci/chore/style when those are the primary changes
+- ignore formatting noise, snapshots, generated lockfiles, and unrelated churn unless they are the main change
+
+# CODE CHANGES:
+${clippedDiff}
+
+Now generate a commit message that describes the CODE CHANGES.
+`;
+}
+
+function buildPrSummaryPrompt(branchContext: BranchDiffContext, branchPurpose: string): string {
+  const changedFilesSection = branchContext.changedFiles.length > 0
+    ? branchContext.changedFiles.map((file: string) => `- ${file}`).join("\n")
+    : "- No committed file changes detected";
+  const commitsSection = branchContext.commits.length > 0
+    ? branchContext.commits.map((commit: string) => `- ${commit}`).join("\n")
+    : "- No commits ahead of base branch";
+  const branchPurposeSection = branchPurpose.trim()
+    ? `Branch purpose from developer:\n${branchPurpose.trim()}\n\n`
+    : "";
+  const context = clipText(
+    `Current branch: ${branchContext.currentBranch}
+Remote: ${branchContext.remote}
+Base branch: ${branchContext.baseBranch}
+Base ref: ${branchContext.baseRef}
+Merge base: ${branchContext.mergeBase}
+
+Changed files:
+${changedFilesSection}
+
+Commits ahead of base:
+${commitsSection}
+
+Committed branch diff:
+${branchContext.diff || "No git diff available."}`,
+    maxContextChars
+  );
+
+  return `You are an AI programming assistant helping a software developer write a pull request summary for the current branch.
+Use only the committed branch diff and the branch context below to write the summary.
+The optional purpose text is supporting context only and must not override, extend, or rationalize facts that are not present in the diff.
+The purpose text may contain intent, instructions, or preferences such as output language.
+Use it only when it helps produce a better summary that still matches the diff.
+Do not quote or mechanically restate the purpose text in the overview.
+If the purpose text conflicts with the diff, ignore the purpose text and follow the diff.
+
+${branchPurposeSection}# Output format
+Return Markdown only.
+Use the following section headings exactly as written:
+
+## Summary
+- start with a short 1 to 2 sentence overview that explains the branch purpose based on the actual code changes
+- if purpose text is provided, use it only to refine or complete that overview when it matches the diff
+- do not simply restate the purpose text without connecting it to the branch changes
+- write 2 to 5 bullets describing the most important code changes
+- prioritize reviewer-relevant impact such as behavior changes, interface changes, dependencies, risks, and scope
+- avoid a file-by-file changelog unless naming a file clearly helps the reviewer
+
+## Testing
+- list tests only when the branch context explicitly states that they were actually run
+- do not infer test execution from changed test files, test code, or commit messages
+- if there is no explicit evidence of executed tests, output exactly "- Not run"
+
+## Notes
+- include this section only when there are reviewer-relevant caveats, follow-ups, migration concerns, breaking changes, or rollout risks
+- omit this section entirely when there is nothing meaningful to note
+
+# Output rules
+- do not wrap the response in code fences
+- do not output any introduction or conclusion
+- do not output empty sections
+- do not mention files unless they add reviewer value
+- do not invent tests, behavior, or product intent not supported by the diff
+- keep the summary concise and practical for a PR description
+- prefer bullets over paragraphs inside sections
+- when information is incomplete, stay conservative instead of guessing
+
+# BRANCH CONTEXT
+${context}
+
+  Now generate the PR summary.
+`;
+}
+
+function buildSummaryOverview(branchContext: BranchDiffContext): string {
+  return `This branch updates \`${branchContext.currentBranch}\` relative to \`${branchContext.baseBranch}\`.`;
+}
+
+async function getChangedFilesFromStatus(cwd: string): Promise<string[]> {
+  const status = await tryRunGit(cwd, ["status", "--porcelain"], {
+    timeout: 10000,
+    maxBuffer: 1024 * 1024,
+  });
+
+  if (!status) {
+    return [];
+  }
+
+  return status
+    .split("\n")
+    .map((line: string) => line.trim())
+    .filter((line: string) => line.length >= 4)
+    .map((line: string) => {
+      const filePart = line.slice(3).trim();
+      const renamed = filePart.includes("->") ? filePart.split("->").pop() ?? filePart : filePart;
+      return renamed.trim();
+    })
+    .filter((file: string) => file.length > 0);
+}
+
+function buildCommitFallback(changedFiles: string[]): string {
+  if (changedFiles.length === 1) {
+    return `chore: update ${changedFiles[0]}`;
+  }
+  if (changedFiles.length > 1) {
+    return `chore: update ${changedFiles.length} files`;
+  }
+
+  return "chore: update repository";
 }
 
 const messages = {
   status: {
     processingCommitMessage: () => "$(sync~spin) Codex: Generating commit message...",
     processingPrSummary: () => "$(sync~spin) Codex: Generating PR summary...",
+    cancelTooltip: (kind: GenerationKind) => `Click to cancel ${getGenerationLabel(kind).toLowerCase()} generation`,
+  },
+  info: {
+    cancelled: (kind: GenerationKind) => `${getGenerationLabel(kind)} generation canceled.`,
   },
   errors: {
     noResult: () => "No valid commit message was received from Codex.",
-    failed: (e: string) => `Failed to run Codex: ${e}`,
+    failed: (kind: GenerationKind, reason: string) => `${getGenerationLabel(kind)} generation failed: ${reason}`,
+    timeout: (kind: GenerationKind, timeoutSeconds: number) => `${getGenerationLabel(kind)} generation timed out after ${timeoutSeconds} seconds.`,
     noRepository: () => "No git repository is available.",
   },
 };
@@ -861,38 +1218,85 @@ const messages = {
 export function activate(context: vscode.ExtensionContext): void {
   const output = vscode.window.createOutputChannel("codex git gen");
   const statusSpinner = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 1000);
-  let activeGeneration: GenerationKind | undefined;
-
-  const setGeneratingState = async (kind?: GenerationKind): Promise<void> => {
-    activeGeneration = kind;
-
-    await vscode.commands.executeCommand("setContext", isGeneratingContextKey, Boolean(kind));
-    await vscode.commands.executeCommand("setContext", generatingCommitContextKey, kind === "commitMessage");
-    await vscode.commands.executeCommand("setContext", generatingPrSummaryContextKey, kind === "prSummary");
+  let activeGeneration: GenerationSession | undefined;
+  const appendGenerationLogLine = (kind: GenerationKind, line: string): void => {
+    const prefix = getGenerationLogPrefix(kind);
+    output.appendLine(`[${prefix}] ${line}`);
   };
 
-  const showGenerationState = (kind: GenerationKind): void => {
-    statusSpinner.text = kind === "commitMessage"
+  const setGeneratingState = async (session?: GenerationSession): Promise<void> => {
+    activeGeneration = session;
+
+    await vscode.commands.executeCommand("setContext", isGeneratingContextKey, Boolean(session));
+    await vscode.commands.executeCommand("setContext", generatingCommitContextKey, session?.kind === "commitMessage");
+    await vscode.commands.executeCommand("setContext", generatingPrSummaryContextKey, session?.kind === "prSummary");
+  };
+
+  const showGenerationState = (session: GenerationSession): void => {
+    statusSpinner.text = session.kind === "commitMessage"
       ? messages.status.processingCommitMessage()
       : messages.status.processingPrSummary();
+    statusSpinner.tooltip = messages.status.cancelTooltip(session.kind);
+    statusSpinner.command = session.cancelCommandId;
     statusSpinner.show();
   };
 
   const clearGenerationState = (): void => {
     statusSpinner.hide();
     statusSpinner.text = "";
+    statusSpinner.tooltip = undefined;
+    statusSpinner.command = undefined;
   };
 
-  const withGenerationLock = async (kind: GenerationKind, task: () => Promise<void>): Promise<void> => {
+  const handleGenerationFailure = (kind: GenerationKind, generationTimeoutSeconds: number, error: unknown): void => {
+    const prefix = getGenerationLogPrefix(kind);
+
+    if (isCommandAbortedError(error)) {
+      output.appendLine(`[${prefix}] canceled by user`);
+      void vscode.window.showInformationMessage(messages.info.cancelled(kind));
+      return;
+    }
+
+    if (isCommandTimeoutError(error)) {
+      output.appendLine(`[${prefix}] timed out after ${generationTimeoutSeconds} seconds`);
+      void vscode.window.showErrorMessage(messages.errors.timeout(kind, generationTimeoutSeconds));
+      return;
+    }
+
+    const reason = describeError(error);
+    output.appendLine(`[${prefix}] ${reason}`);
+    void vscode.window.showErrorMessage(messages.errors.failed(kind, reason));
+  };
+
+  const cancelGeneration = (kind: GenerationKind): void => {
+    if (!activeGeneration || activeGeneration.kind !== kind) {
+      return;
+    }
+
+    activeGeneration.abortController.abort();
+  };
+
+  const withGenerationLock = async (
+    kind: GenerationKind,
+    task: (session: GenerationSession, generationTimeoutSeconds: number) => Promise<void>
+  ): Promise<void> => {
     if (activeGeneration) {
       return;
     }
 
-    await setGeneratingState(kind);
-    showGenerationState(kind);
+    const generationTimeoutSeconds = getExtensionSettings().generationTimeoutSeconds;
+    const session: GenerationSession = {
+      kind,
+      abortController: new AbortController(),
+      startedAt: Date.now(),
+      cancelCommandId: getCancelCommandId(kind),
+    };
+
+    await setGeneratingState(session);
+    showGenerationState(session);
 
     try {
-      await task();
+      await task(session, generationTimeoutSeconds);
     } finally {
       await setGeneratingState(undefined);
       clearGenerationState();
@@ -903,11 +1307,11 @@ export function activate(context: vscode.ExtensionContext): void {
   void setGeneratingState(undefined);
 
   const commitProcessingDisposable = vscode.commands.registerCommand("codexgit.generateCommitMessageProcessing", async () => {
-    return;
+    cancelGeneration("commitMessage");
   });
 
   const prProcessingDisposable = vscode.commands.registerCommand("codexgit.generatePrSummaryProcessing", async () => {
-    return;
+    cancelGeneration("prSummary");
   });
 
   const commitDisposable = vscode.commands.registerCommand("codexgit.generateCommitMessage", async (repositoryContext?: unknown) => {
@@ -917,19 +1321,24 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
 
-    await withGenerationLock("commitMessage", async () => {
+    await withGenerationLock("commitMessage", async (session, generationTimeoutSeconds) => {
       try {
-        const message = await generateCommitMessage(repository.rootUri.fsPath);
+        appendGenerationLogLine("commitMessage", `Starting generation with timeout ${generationTimeoutSeconds}s.`);
+        const message = await generateCommitMessage(
+          repository.rootUri.fsPath,
+          session,
+          generationTimeoutSeconds,
+          (line) => appendGenerationLogLine("commitMessage", line)
+        );
         if (!message) {
           vscode.window.showErrorMessage(messages.errors.noResult());
           return;
         }
 
         repository.inputBox.value = message;
+        appendGenerationLogLine("commitMessage", "Commit message written to SCM input.");
       } catch (error) {
-        const reason = error instanceof Error ? error.message : "Unknown error";
-        output.appendLine(`[commit-message] ${reason}`);
-        vscode.window.showErrorMessage(messages.errors.failed(reason));
+        handleGenerationFailure("commitMessage", generationTimeoutSeconds, error);
       }
     });
   });
@@ -950,14 +1359,20 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
 
-    await withGenerationLock("prSummary", async () => {
+    await withGenerationLock("prSummary", async (session, generationTimeoutSeconds) => {
       try {
-        const summary = await generatePrSummary(repository.rootUri.fsPath, branchPurpose);
+        appendGenerationLogLine("prSummary", `Starting generation with timeout ${generationTimeoutSeconds}s.`);
+        const summary = await generatePrSummary(
+          repository.rootUri.fsPath,
+          branchPurpose,
+          session,
+          generationTimeoutSeconds,
+          (line) => appendGenerationLogLine("prSummary", line)
+        );
         await openMarkdownDocument(summary);
+        appendGenerationLogLine("prSummary", "PR summary document opened.");
       } catch (error) {
-        const reason = error instanceof Error ? error.message : "Unknown error";
-        output.appendLine(`[pr-summary] ${reason}`);
-        vscode.window.showErrorMessage(reason);
+        handleGenerationFailure("prSummary", generationTimeoutSeconds, error);
       }
     });
   });

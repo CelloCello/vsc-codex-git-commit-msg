@@ -23,7 +23,7 @@ Writing good commit messages and PR descriptions takes context switching. This e
 - Git available in your shell
 - Codex CLI (`codex`) available in `PATH` for AI-generated messages
 
-If Codex CLI is not found or fails, the extension still returns fallback content based on changed files.
+If Codex CLI is unavailable or returns no usable output, the extension falls back to deterministic content. Runtime failures, timeouts, and user cancellations surface an explicit message instead.
 
 ## Settings
 
@@ -34,6 +34,10 @@ This extension adds the following VS Code settings:
   - Options:
     - `stagedOnly`: only sends staged diff content to Codex
     - `stagedAndUnstaged`: sends both staged and unstaged diff content
+- `codexgit.generationTimeoutSeconds`
+  - Default: `120`
+  - Minimum: `5`
+  - Shared timeout in seconds for Codex generation after the Codex CLI process starts
 - `codexgit.commitMessage.model`
   - Default: empty
   - When set, passed to Codex as `--model <value>` for commit message generation
@@ -113,11 +117,14 @@ This project currently does not include automated tests. The expected validation
 10. Change settings under `codexgit.*` and verify:
    - `diffMode = stagedOnly` only considers staged diff
    - `diffMode = stagedAndUnstaged` includes both diff sections
+   - `generationTimeoutSeconds` changes the shared Codex timeout for commit generation and PR summary generation
    - `commitMessage.model` is passed through to Codex for commit generation when set
    - `commitMessage.reasoningEffort` changes the commit-generation override value
    - `prSummary.model` is passed through to Codex for PR summary generation when set
    - `prSummary.reasoningEffort` changes the PR-summary override value
 11. Temporarily make `codex` unavailable and confirm the fallback commit message and fallback PR summary still work.
+12. Set `generationTimeoutSeconds` to a low value and confirm timeout shows an error, resets the spinning state, and does not insert fallback content.
+13. Start generation and click the spinning SCM action or status bar item to confirm cancellation stops the request and resets the UI state.
 
 ## Packaging
 
@@ -143,6 +150,7 @@ Open the Source Control view and click:
 
 - the sparkle button to run `Generate Commit Message` and fill the commit input automatically
 - the pull-request button to run `Generate PR Summary` and open a new untitled Markdown editor
+- the spinning action while generation is running to cancel the in-flight Codex request
 
 ![Source Control title button usage](resources/how-to.png)
 
@@ -155,7 +163,8 @@ Open the Source Control view and click:
    - Command Palette (`Cmd/Ctrl+Shift+P`)
 4. Run `Generate PR Summary` when you want a PR-style summary for the committed branch delta against the detected base branch.
 5. Optionally add a short branch-purpose note in the input box.
-6. Review the generated untitled Markdown document or commit message.
+6. If generation takes too long or appears stuck, click the spinning Source Control action or status bar item to cancel it.
+7. Review the generated untitled Markdown document or commit message.
 
 ## Command
 
@@ -166,10 +175,12 @@ Open the Source Control view and click:
 
 1. Reads staged changes by default, or both staged and unstaged changes when configured.
 2. Builds a strict prompt for a conventional commit subject with an optional short bullet-list body.
-3. Runs `codex exec`, applying the feature-specific `model` and `reasoning effort` overrides when present.
-4. Normalizes the result into `subject` or `subject + blank line + bullet list`, with the body capped at 7 bullet lines.
-5. Writes the result to the SCM input.
-6. If Codex is unavailable, falls back to:
+3. Runs `codex exec` in a non-interactive ephemeral mode, applying the feature-specific `model` and `reasoning effort` overrides when present.
+4. Applies the shared `codexgit.generationTimeoutSeconds` timeout to the Codex process and allows cancellation from the spinning SCM action or status bar item.
+5. Streams Codex CLI logs into the `codex git gen` output channel while generation is running.
+6. Normalizes the result into `subject` or `subject + blank line + bullet list`, with the body capped at 7 bullet lines.
+7. Writes the result to the SCM input.
+8. If Codex is unavailable or returns no usable output, falls back to:
    - `chore: update <file>` for one file
    - `chore: update <N> files` for multiple files
    - `chore: update repository` when no file details are available
@@ -179,17 +190,22 @@ For PR summaries, the extension:
 1. Detects the current branch and tries to resolve a base branch from upstream, `origin/HEAD`, or `main`/`master`/`develop`.
 2. Computes the committed branch diff from `merge-base(base, HEAD)..HEAD`.
 3. Prompts for an optional branch-purpose note and sends that as supporting context to Codex.
-4. Opens the result in a new untitled Markdown editor.
-5. Falls back to a deterministic Markdown summary when Codex is unavailable or returns unusable output.
+4. Applies the shared timeout and allows cancellation from the spinning SCM action or status bar item while Codex is running.
+5. Opens the result in a new untitled Markdown editor.
+6. Falls back to a deterministic Markdown summary when Codex is unavailable or returns unusable output.
 
 ## Troubleshooting
 
 - `No git repository is available`
   - Open a folder that contains a `.git` repository.
-- `Failed to run Codex`
-  - Ensure `codex` is installed and reachable from terminal (`command -v codex`).
+- `Commit message generation failed...` or `PR summary generation failed...`
+  - Ensure `codex` is installed and reachable from terminal (`command -v codex`), then inspect the `codex git gen` output channel for the underlying Codex startup, retry, or network error.
+- `Commit message generation timed out...` or `PR summary generation timed out...`
+  - Increase `codexgit.generationTimeoutSeconds` if Codex needs more time for your repository.
+- Generation canceled
+  - This appears after clicking the spinning Source Control action or status bar item while Codex is running.
 - Empty or unexpected message
-  - Check repository diff state and retry after staging relevant changes.
+  - Check repository diff state and retry after staging relevant changes. If Codex produced no usable output, the extension falls back to deterministic content.
 - `Unable to detect a git remote` or `Unable to detect a base branch`
   - Ensure the repository has a remote configured and that `origin/HEAD`, `main`, `master`, or `develop` exists locally or on the remote.
 
